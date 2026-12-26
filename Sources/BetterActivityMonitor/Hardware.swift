@@ -1,0 +1,272 @@
+import Darwin
+import Foundation
+import IOKit
+import SystemConfiguration
+
+/// Holds I/O counter baselines and stable device metadata, not historical samples.
+final class HardwareSampler {
+    private var disksByID: [UInt64: DiskState] = [:]
+    private var accelerator: io_service_t = 0
+    private var gpuName: Metric<String> = .unavailable(.unsupported)
+    private var interfaceBuffer = [ifmibdata](repeating: ifmibdata(), count: 32)
+    private var interfaceCounters: [String: (received: UInt64, sent: UInt64)] = [:]
+    private let configuration = NetworkConfiguration()
+
+    deinit {
+        if accelerator != 0 { IOObjectRelease(accelerator) }
+    }
+
+    func disks(elapsed: Double?) -> Metric<[DiskSample]> {
+        var iterator: io_iterator_t = 0
+        let result = IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOBlockStorageDriver"), &iterator)
+        guard result == KERN_SUCCESS else {
+            disksByID.removeAll(keepingCapacity: true)
+            return .unavailable(.collectionFailed)
+        }
+        defer { IOObjectRelease(iterator) }
+
+        var next: [UInt64: DiskState] = [:]
+        var rows: [DiskSample] = []
+        while true {
+            let service = IOIteratorNext(iterator)
+            guard service != 0 else { break }
+            defer { IOObjectRelease(service) }
+            // Iterator position changes on hot plug; the registry ID lasts for this attachment.
+            var id: UInt64 = 0
+            guard IORegistryEntryGetRegistryEntryID(service, &id) == KERN_SUCCESS,
+                  var disk = disksByID[id] ?? DiskState.read(driver: service) else {
+                // Do not publish an incomplete physical-disk aggregate during a detach.
+                disksByID.removeAll(keepingCapacity: true)
+                return .unavailable(.temporarilyUnavailable)
+            }
+            if !disk.virtual {
+                let stats = property(service, "Statistics") as? NSDictionary
+                rows.append(disk.sample(id: id, stats: stats, elapsed: elapsed))
+            }
+            next[id] = disk
+        }
+        guard IOIteratorIsValid(iterator) != 0 else {
+            disksByID.removeAll(keepingCapacity: true)
+            return .unavailable(.temporarilyUnavailable)
+        }
+        disksByID = next
+        rows.sort { $0.id < $1.id }
+        return .available(rows)
+    }
+
+    func gpu() -> GPUSample {
+        if accelerator == 0 {
+            accelerator = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAccelerator"))
+            if accelerator != 0 {
+                gpuName = text(property(accelerator, "model"))
+            }
+        }
+        let model: Metric<String> = accelerator == 0 ? .unavailable(.unsupported) : gpuName
+        let stats = accelerator == 0 ? nil : property(accelerator, "PerformanceStatistics") as? NSDictionary
+        let reason: MetricAvailability = accelerator == 0 ? .unsupported : .temporarilyUnavailable
+        if stats == nil && accelerator != 0 {
+            IOObjectRelease(accelerator)
+            accelerator = 0
+        }
+        func percent(_ key: String) -> Metric<Double> {
+            guard let stats else { return .unavailable(reason) }
+            guard let value = (stats[key] as? NSNumber)?.doubleValue else { return .unavailable(.unsupported) }
+            return (0...100).contains(value) ? .available(value) : .unavailable(.collectionFailed)
+        }
+        func memory(_ key: String) -> Metric<UInt64> {
+            guard let stats else { return .unavailable(reason) }
+            return counter(stats, key)
+        }
+        #if arch(arm64)
+        // Alloc system memory is a reservation, not the GPU's capacity or in-use bytes.
+        let unified = true
+        let used = memory("In use system memory")
+        let total = Metric<UInt64>.unavailable(.notApplicable)
+        #else
+        let unified = false
+        let used = memory("vramUsedBytes")
+        let total = memory("vramTotalBytes")
+        #endif
+        return GPUSample(
+            model: model,
+            percent: percent("Device Utilization %"), rendererPercent: percent("Renderer Utilization %"),
+            tilerPercent: percent("Tiler Utilization %"),
+            usedBytes: used, totalBytes: total, isUnified: unified
+        )
+    }
+
+    func interfaces(elapsed: Double?) -> Metric<[InterfaceSample]> {
+        // getifaddrs returns 32-bit counters. IFALLDATA obtains every if_data64 in one syscall.
+        var mib = [CTL_NET, PF_LINK, NETLINK_GENERIC, IFMIB_IFALLDATA, 0, IFDATA_GENERAL]
+        let stride = MemoryLayout<ifmibdata>.stride
+        var bytes = interfaceBuffer.count * stride
+        var result = sysctl(&mib, UInt32(mib.count), &interfaceBuffer, &bytes, nil, 0)
+        if result != 0 && errno == ENOMEM {
+            if sysctl(&mib, UInt32(mib.count), nil, &bytes, nil, 0) == 0 {
+                interfaceBuffer = Array(repeating: ifmibdata(), count: bytes / stride + 1)
+                bytes = interfaceBuffer.count * stride
+                result = sysctl(&mib, UInt32(mib.count), &interfaceBuffer, &bytes, nil, 0)
+            }
+        }
+        guard result == 0, bytes % stride == 0 else {
+            let reason: MetricAvailability = result == 0 ? .collectionFailed : .failure(errno)
+            interfaceCounters.removeAll(keepingCapacity: true)
+            return .unavailable(reason)
+        }
+        configuration.refresh()
+        var next: [String: (received: UInt64, sent: UInt64)] = [:]
+        var rows: [InterfaceSample] = []
+        let up = UInt32(IFF_UP | IFF_RUNNING)
+        for var item in interfaceBuffer.prefix(bytes / stride) {
+            guard item.ifmd_flags & (up | UInt32(IFF_LOOPBACK)) == up else { continue }
+            let name = withUnsafeBytes(of: &item.ifmd_name) {
+                String(decoding: $0.prefix(while: { $0 != 0 }), as: UTF8.self)
+            }
+            guard configuration.isActive(name) else { continue }
+            let current = item.ifmd_data
+            let previous = interfaceCounters[name]
+            let received = delta(.available(current.ifi_ibytes), previous?.received, elapsed)
+            let sent = delta(.available(current.ifi_obytes), previous?.sent, elapsed)
+            next[name] = (current.ifi_ibytes, current.ifi_obytes)
+            rows.append(InterfaceSample(
+                id: name, addresses: configuration.addresses(name),
+                receiveBytesPerSecond: received.rate(elapsed), sendBytesPerSecond: sent.rate(elapsed)
+            ))
+        }
+        interfaceCounters = next
+        return .available(rows)
+    }
+}
+
+private func property(_ entry: io_registry_entry_t, _ key: String) -> AnyObject? {
+    IORegistryEntryCreateCFProperty(entry, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+}
+
+private func text(_ value: Any?) -> Metric<String> {
+    let string: String?
+    if let data = value as? Data {
+        string = String(decoding: data.prefix(while: { $0 != 0 }), as: UTF8.self)
+    } else {
+        string = value as? String
+    }
+    guard let trimmed = string?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+        return .unavailable(.unsupported)
+    }
+    return .available(trimmed)
+}
+
+private func counter(_ stats: NSDictionary, _ key: String) -> Metric<UInt64> {
+    guard let value = stats[key] as? NSNumber else { return .unavailable(.unsupported) }
+    return .available(value.uint64Value)
+}
+
+private func delta(_ current: Metric<UInt64>, _ previous: UInt64?, _ elapsed: Double?) -> Metric<UInt64> {
+    current.flatMap { value in
+        guard elapsed != nil, let previous, value >= previous else { return .unavailable(.temporarilyUnavailable) }
+        return .available(value - previous)
+    }
+}
+
+private extension Metric where Value == UInt64 {
+    func rate(_ elapsed: Double?) -> Metric<Double> {
+        guard let elapsed else { return .unavailable(.temporarilyUnavailable) }
+        return map { Double($0) / elapsed }
+    }
+}
+
+/// Registry key decoding and delta arithmetic are separate from the IOKit handle lifetime.
+struct DiskState {
+    let model: Metric<String>
+    let medium: Metric<String>
+    let connection: Metric<String>
+    let virtual: Bool
+    private var previous: NSDictionary?
+
+    static func read(driver: io_registry_entry_t) -> Self? {
+        var parent: io_registry_entry_t = 0
+        guard IORegistryEntryGetParentEntry(driver, kIOServicePlane, &parent) == KERN_SUCCESS else { return nil }
+        defer { IOObjectRelease(parent) }
+        return Self(device: property(parent, "Device Characteristics") as? NSDictionary,
+                    bus: property(parent, "Protocol Characteristics") as? NSDictionary)
+    }
+
+    init(device: NSDictionary?, bus: NSDictionary?) {
+        model = text(device?["Product Name"])
+        medium = text(device?["Medium Type"])
+        connection = text(bus?["Physical Interconnect"])
+        virtual = connection.value == "Virtual Interface"
+    }
+
+    mutating func sample(id: UInt64, stats: NSDictionary?, elapsed: Double?) -> DiskSample {
+        defer { previous = stats }
+        func change(_ key: String) -> Metric<UInt64> {
+            guard let stats else { return .unavailable(.temporarilyUnavailable) }
+            return delta(counter(stats, key), (previous?[key] as? NSNumber)?.uint64Value, elapsed)
+        }
+        let read = change("Operations (Read)")
+        let write = change("Operations (Write)")
+        func sum(_ a: Metric<UInt64>, _ b: Metric<UInt64>) -> Metric<Double> {
+            a.flatMap { x in b.map { Double(x) + Double($0) } }
+        }
+        let latency = sum(read, write).flatMap { count -> Metric<Double> in
+            guard count > 0 else { return .unavailable(.notApplicable) }
+            // IOBlockStorageDriver Total Time is cumulative service time in nanoseconds.
+            let total = sum(change("Total Time (Read)"), change("Total Time (Write)"))
+            return total.flatMap { ns in
+                ns > 0 ? .available(ns / count / 1e6) : .unavailable(.unsupported)
+            }
+        }
+        return DiskSample(
+            id: id, model: model, medium: medium, connection: connection,
+            readBytesPerSecond: change("Bytes (Read)").rate(elapsed),
+            writeBytesPerSecond: change("Bytes (Write)").rate(elapsed),
+            readIOPS: read.rate(elapsed), writeIOPS: write.rate(elapsed), latencyMilliseconds: latency
+        )
+    }
+}
+
+/// IFF_RUNNING indicates allocated resources, even on unplugged adapters. Consult
+/// configd for carrier state and addresses; only rebuild them when its keys change.
+private final class NetworkConfiguration {
+    private let patterns = ["State:/Network/Interface/[^/]+/(IPv4|IPv6|Link)"] as CFArray
+    private let store = SCDynamicStoreCreate(nil, "BetterActivityMonitor" as CFString, nil, nil)
+    private var watching = false
+    private var inactive: Set<String> = []
+    private var addressesByName: [String: [String]]?
+
+    init() {
+        if let store { watching = SCDynamicStoreSetNotificationKeys(store, nil, patterns) }
+    }
+
+    func refresh() {
+        if watching, let store, let changes = SCDynamicStoreCopyNotifiedKeys(store),
+           CFArrayGetCount(changes) == 0, addressesByName != nil { return }
+        inactive.removeAll(keepingCapacity: true)
+        guard let states = SCDynamicStoreCopyMultiple(store, nil, patterns) as? [String: [String: Any]] else {
+            addressesByName = nil
+            return
+        }
+        var addresses: [String: [String]] = [:]
+        for (key, values) in states {
+            let components = key.split(separator: "/")
+            guard components.count == 5 else { continue }
+            let name = String(components[3])
+            if values["Active"] as? Bool == false { inactive.insert(name) }
+            guard let ips = values["Addresses"] as? [String], !ips.isEmpty else { continue }
+            if components[4] == "IPv4" {
+                addresses[name, default: []].insert(contentsOf: ips, at: 0)
+            } else {
+                addresses[name, default: []].append(contentsOf: ips)
+            }
+        }
+        addressesByName = addresses
+    }
+
+    func isActive(_ name: String) -> Bool { !inactive.contains(name) }
+
+    func addresses(_ name: String) -> Metric<[String]> {
+        guard let addressesByName else { return .unavailable(.collectionFailed) }
+        guard let ips = addressesByName[name] else { return .unavailable(.notApplicable) }
+        return .available(ips)
+    }
+}

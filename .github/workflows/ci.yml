@@ -1,0 +1,25 @@
+name: macOS
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-package:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test
+        run: ./scripts/build.sh test
+      - name: Build and verify the signed app bundle
+        run: ./scripts/build.sh
+      - name: Sample live telemetry
+        run: '"dist/Better Activity Monitor.app/Contents/MacOS/BetterActivityMonitor" --benchmark 10'

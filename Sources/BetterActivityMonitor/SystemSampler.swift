@@ -1,0 +1,355 @@
+import Darwin
+import Foundation
+
+struct SystemSample: Sendable {
+    let cpu: CPUSample
+    let memory: MemorySample
+    let disks: [DiskSample]
+    let interfaces: [InterfaceSample]
+    let gpu: GPUSample
+    let diskReadBytesPerSecond: Metric<Double>
+    let diskWriteBytesPerSecond: Metric<Double>
+    let networkReceiveBytesPerSecond: Metric<Double>
+    let networkSendBytesPerSecond: Metric<Double>
+}
+
+struct CPUSample: Sendable {
+    let percent: Metric<Double>
+    let kernelPercent: Metric<Double>
+    let corePercents: [Metric<Double>]
+    let model: Metric<String>
+    let physicalCores: Metric<Int>
+    let logicalCores: Metric<Int>
+    let l1Bytes: Metric<UInt64>
+    let l2Bytes: Metric<UInt64>
+    let l3Bytes: Metric<UInt64>
+    let virtualizationSupported: Metric<Bool>
+    let threads: Metric<Int32>
+    let openFiles: Metric<UInt64>
+    let uptimeSeconds: Metric<Double>
+    /// One, five and fifteen minute averages, in that order.
+    let loadAverage: Metric<[Double]>
+}
+
+enum MemoryPressure: Sendable {
+    case normal, warning, critical
+}
+
+struct MemorySample: Sendable {
+    let totalBytes: Metric<UInt64>
+    let usedBytes: Metric<UInt64>
+    let appBytes: Metric<UInt64>
+    let wiredBytes: Metric<UInt64>
+    let compressedBytes: Metric<UInt64>
+    let cachedBytes: Metric<UInt64>
+    let freeBytes: Metric<UInt64>
+    let availableBytes: Metric<UInt64>
+    let activeBytes: Metric<UInt64>
+    let purgeableBytes: Metric<UInt64>
+    let swapUsedBytes: Metric<UInt64>
+    let swapTotalBytes: Metric<UInt64>
+    let percent: Metric<Double>
+    let pressurePercent: Metric<Double>
+    let pressure: Metric<MemoryPressure>
+}
+
+struct DiskSample: Identifiable, Sendable {
+    let id: UInt64
+    let model: Metric<String>
+    let medium: Metric<String>
+    let connection: Metric<String>
+    let readBytesPerSecond: Metric<Double>
+    let writeBytesPerSecond: Metric<Double>
+    let readIOPS: Metric<Double>
+    let writeIOPS: Metric<Double>
+    let latencyMilliseconds: Metric<Double>
+}
+
+struct InterfaceSample: Identifiable, Sendable {
+    let id: String
+    let addresses: Metric<[String]>
+    let receiveBytesPerSecond: Metric<Double>
+    let sendBytesPerSecond: Metric<Double>
+}
+
+struct GPUSample: Sendable {
+    let model: Metric<String>
+    let percent: Metric<Double>
+    let rendererPercent: Metric<Double>
+    let tilerPercent: Metric<Double>
+    let usedBytes: Metric<UInt64>
+    /// Dedicated memory capacity; not applicable to a unified memory GPU.
+    let totalBytes: Metric<UInt64>
+    let isUnified: Bool
+}
+
+/// The sampling actor owns this instance and the baselines for its previous frame.
+final class SystemSampler {
+    private let host = mach_host_self()
+    private let processorSet: processor_set_name_t
+    private let model = cpuBrand()
+    private let physicalCores = number("hw.physicalcpu").map(Int.init)
+    private let logicalCores = number("hw.logicalcpu").map(Int.init)
+    private let virtualizationSupported = number("kern.hv_support").map { $0 != 0 }
+    private let caches = cacheSizes()
+    private let totalMemory = ProcessInfo.processInfo.physicalMemory
+    private let pageSize = UInt64(getpagesize())
+    private var ticks: [CPUTicks] = []
+    private let hardware = HardwareSampler()
+
+    init() {
+        var name: processor_set_name_t = 0
+        processorSet = processor_set_default(host, &name) == KERN_SUCCESS ? name : 0
+    }
+
+    deinit {
+        if processorSet != 0 { mach_port_deallocate(mach_task_self_, processorSet) }
+        mach_port_deallocate(mach_task_self_, host)
+    }
+
+    func sample(elapsed: Double?) -> SystemSample {
+        let interval = elapsed.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        let cpu = sampleCPU(reset: interval == nil)
+        let memory = sampleMemory()
+        let disks = hardware.disks(elapsed: interval)
+        let interfaces = hardware.interfaces(elapsed: interval)
+
+        return SystemSample(
+            cpu: cpu, memory: memory,
+            disks: disks.value ?? [], interfaces: interfaces.value ?? [], gpu: hardware.gpu(),
+            diskReadBytesPerSecond: disks.flatMap { sum($0, \.readBytesPerSecond) },
+            diskWriteBytesPerSecond: disks.flatMap { sum($0, \.writeBytesPerSecond) },
+            networkReceiveBytesPerSecond: interfaces.flatMap { sum($0, \.receiveBytesPerSecond) },
+            networkSendBytesPerSecond: interfaces.flatMap { sum($0, \.sendBytesPerSecond) }
+        )
+    }
+
+    private func sum<T>(_ rows: [T], _ key: KeyPath<T, Metric<Double>>) -> Metric<Double> {
+        guard !rows.isEmpty else { return .unavailable(.notApplicable) }
+        var total = 0.0
+        for row in rows {
+            let rate = row[keyPath: key]
+            guard let value = rate.value else { return .unavailable(rate.availability) }
+            total += value
+        }
+        return .available(total)
+    }
+
+    private func sampleCPU(reset: Bool) -> CPUSample {
+        var corePercents: [Metric<Double>] = []
+        let utilization = readTicks(reset: reset, corePercents: &corePercents)
+        var loads = [Double](repeating: 0, count: 3)
+        let received = getloadavg(&loads, 3)
+        return CPUSample(
+            percent: utilization.flatMap(\.percent),
+            kernelPercent: utilization.flatMap(\.kernelPercent),
+            corePercents: corePercents, model: model, physicalCores: physicalCores, logicalCores: logicalCores,
+            l1Bytes: caches.l1, l2Bytes: caches.l2, l3Bytes: caches.l3,
+            virtualizationSupported: virtualizationSupported,
+            threads: threadCount(), openFiles: number("kern.num_files"),
+            uptimeSeconds: .available(Double(clock_gettime_nsec_np(CLOCK_MONOTONIC)) / 1e9),
+            loadAverage: received == 3 ? .available(loads) : .unavailable(.collectionFailed)
+        )
+    }
+
+    // kern.num_threads is thread_max, not the live count. Mach exposes the latter in
+    // one load-info call without inspecting any individual task or requiring root.
+    private func threadCount() -> Metric<Int32> {
+        guard processorSet != 0 else { return .unavailable(.collectionFailed) }
+        var stats = processor_set_load_info_data_t()
+        let capacity = MemoryLayout.size(ofValue: stats) / MemoryLayout<integer_t>.stride
+        var count = mach_msg_type_number_t(capacity)
+        let result = withUnsafeMutablePointer(to: &stats) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: capacity) {
+                processor_set_statistics(processorSet, PROCESSOR_SET_LOAD_INFO, $0, &count)
+            }
+        }
+        guard result == KERN_SUCCESS, count == capacity else { return .unavailable(.collectionFailed) }
+        return .available(stats.thread_count)
+    }
+
+    private func readTicks(reset: Bool, corePercents: inout [Metric<Double>]) -> Metric<CPUTicks> {
+        var processors: natural_t = 0
+        var data: processor_info_array_t?
+        var count: mach_msg_type_number_t = 0
+        let result = host_processor_info(host, PROCESSOR_CPU_LOAD_INFO, &processors, &data, &count)
+        guard result == KERN_SUCCESS, let data else {
+            ticks.removeAll(keepingCapacity: true)
+            return .unavailable(.collectionFailed)
+        }
+        defer {
+            vm_deallocate(mach_task_self_, vm_address_t(bitPattern: data),
+                          vm_size_t(Int(count) * MemoryLayout<integer_t>.stride))
+        }
+        guard processors > 0, Int(count) == Int(processors) * Int(CPU_STATE_MAX) else {
+            ticks.removeAll(keepingCapacity: true)
+            return .unavailable(.collectionFailed)
+        }
+        let hasBaseline = !reset && ticks.count == Int(processors)
+        if !hasBaseline {
+            ticks.removeAll(keepingCapacity: true)
+            ticks.reserveCapacity(Int(processors))
+        }
+        corePercents.reserveCapacity(Int(processors))
+        var total = CPUTicks()
+        for core in 0..<Int(processors) {
+            let current = CPUTicks(data.advanced(by: core * Int(CPU_STATE_MAX)))
+            if hasBaseline {
+                let delta = current.delta(from: ticks[core])
+                ticks[core] = current
+                corePercents.append(delta.percent)
+                total.busy += delta.busy
+                total.kernel += delta.kernel
+                total.idle += delta.idle
+            } else {
+                ticks.append(current)
+                corePercents.append(.unavailable(.temporarilyUnavailable))
+            }
+        }
+        return .available(total)
+    }
+
+    private func sampleMemory() -> MemorySample {
+        let pages = readPages()
+        let app = pages.flatMap { stats -> Metric<UInt64> in
+            guard stats.internal_page_count >= stats.purgeable_count else {
+                return .unavailable(.temporarilyUnavailable)
+            }
+            return .available(UInt64(stats.internal_page_count - stats.purgeable_count) * pageSize)
+        }
+        let wired = pages.map { UInt64($0.wire_count) * pageSize }
+        let compressed = pages.map { UInt64($0.compressor_page_count) * pageSize }
+        let used = app.flatMap { apps in
+            wired.flatMap { wire in compressed.map { min(totalMemory, apps + wire + $0) } }
+        }
+        let swap = swapUsage()
+        let pressure = number("kern.memorystatus_vm_pressure_level").flatMap { raw -> Metric<MemoryPressure> in
+            switch raw {
+            case 1: .available(.normal)
+            case 2: .available(.warning)
+            case 4: .available(.critical)
+            default: .unavailable(.unsupported)
+            }
+        }
+        return MemorySample(
+            totalBytes: .available(totalMemory), usedBytes: used,
+            appBytes: app, wiredBytes: wired, compressedBytes: compressed,
+            cachedBytes: pages.map { (UInt64($0.external_page_count) + UInt64($0.purgeable_count)) * pageSize },
+            freeBytes: pages.map { UInt64($0.free_count) * pageSize },
+            availableBytes: used.map { totalMemory - $0 },
+            activeBytes: pages.map { UInt64($0.active_count) * pageSize },
+            purgeableBytes: pages.map { UInt64($0.purgeable_count) * pageSize },
+            swapUsedBytes: swap.map(\.xsu_used), swapTotalBytes: swap.map(\.xsu_total),
+            percent: used.map { Double($0) * 100 / Double(totalMemory) },
+            pressurePercent: number("kern.memorystatus_level").flatMap {
+                $0 <= 100 ? .available(100 - Double($0)) : .unavailable(.collectionFailed)
+            },
+            pressure: pressure
+        )
+    }
+
+    private func readPages() -> Metric<vm_statistics64> {
+        var pages = vm_statistics64()
+        let capacity = MemoryLayout<vm_statistics64>.stride / MemoryLayout<integer_t>.stride
+        var count = mach_msg_type_number_t(capacity)
+        let result = withUnsafeMutablePointer(to: &pages) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: capacity) {
+                host_statistics64(host, HOST_VM_INFO64, $0, &count)
+            }
+        }
+        guard result == KERN_SUCCESS, count == capacity else { return .unavailable(.collectionFailed) }
+        return .available(pages)
+    }
+}
+
+private struct CPUTicks {
+    var busy: UInt64 = 0
+    var kernel: UInt64 = 0
+    var idle: UInt64 = 0
+
+    init() {}
+
+    init(_ states: UnsafePointer<integer_t>) {
+        func ticks(_ state: Int32) -> UInt64 { UInt64(UInt32(bitPattern: states[Int(state)])) }
+        kernel = ticks(CPU_STATE_SYSTEM)
+        busy = ticks(CPU_STATE_USER) + ticks(CPU_STATE_NICE) + kernel
+        idle = ticks(CPU_STATE_IDLE)
+    }
+
+    func delta(from last: Self) -> Self {
+        // Mach exposes 32-bit counters. A sum of them has the same modular delta.
+        var result = Self()
+        result.busy = (busy &- last.busy) & UInt64(UInt32.max)
+        result.kernel = (kernel &- last.kernel) & UInt64(UInt32.max)
+        result.idle = (idle &- last.idle) & UInt64(UInt32.max)
+        return result
+    }
+
+    var percent: Metric<Double> { fraction(busy) }
+    var kernelPercent: Metric<Double> { fraction(kernel) }
+
+    private func fraction(_ ticks: UInt64) -> Metric<Double> {
+        let elapsed = busy + idle
+        guard elapsed > 0 else { return .unavailable(.temporarilyUnavailable) }
+        return .available(Double(ticks) * 100 / Double(elapsed))
+    }
+}
+
+private func swapUsage() -> Metric<xsw_usage> {
+    var usage = xsw_usage()
+    var size = MemoryLayout<xsw_usage>.size
+    guard sysctlbyname("vm.swapusage", &usage, &size, nil, 0) == 0 else {
+        return .unavailable(.failure(errno))
+    }
+    guard size == MemoryLayout<xsw_usage>.size else { return .unavailable(.collectionFailed) }
+    return .available(usage)
+}
+
+private func cpuBrand() -> Metric<String> {
+    var size = 0
+    let name = "machdep.cpu.brand_string"
+    guard sysctlbyname(name, nil, &size, nil, 0) == 0 else { return .unavailable(.failure(errno)) }
+    var bytes = [UInt8](repeating: 0, count: size)
+    guard sysctlbyname(name, &bytes, &size, nil, 0) == 0 else { return .unavailable(.failure(errno)) }
+    let model = String(decoding: bytes.prefix(while: { $0 != 0 }), as: UTF8.self)
+        .trimmingCharacters(in: .whitespaces)
+    return model.isEmpty ? .unavailable(.unsupported) : .available(model)
+}
+
+private func number(_ name: String) -> Metric<UInt64> {
+    // hw.* reports both 32- and 64-bit quantities on little-endian Macs.
+    var value: UInt64 = 0
+    var size = MemoryLayout<UInt64>.size
+    guard sysctlbyname(name, &value, &size, nil, 0) == 0 else { return .unavailable(.failure(errno)) }
+    guard size == 4 || size == 8 else { return .unavailable(.collectionFailed) }
+    return .available(value)
+}
+
+private func cacheSizes() -> (l1: Metric<UInt64>, l2: Metric<UInt64>, l3: Metric<UInt64>) {
+    // Each performance tier can have different per-core L1 and per-cluster L2 sizes.
+    let levels = number("hw.nperflevels").value ?? 0
+    let prefixes = levels == 0 ? ["hw"] : (0..<levels).map { "hw.perflevel\($0)" }
+    var l1 = Metric<UInt64>.available(0)
+    var l2 = Metric<UInt64>.available(0)
+    for prefix in prefixes {
+        let cores = number("\(prefix).physicalcpu")
+        let instructions = number("\(prefix).l1icachesize")
+        let data = number("\(prefix).l1dcachesize")
+        let shared = number("\(prefix).cpusperl2")
+        let size = number("\(prefix).l2cachesize")
+        l1 = l1.flatMap { total in
+            cores.flatMap { n in instructions.flatMap { i in data.map { total + ($0 + i) * n } } }
+        }
+        l2 = l2.flatMap { total in
+            guard levels > 0 else { return size }
+            return shared.flatMap { group in
+                guard group > 0 else { return .unavailable(.collectionFailed) }
+                return cores.flatMap { n in size.map { total + $0 * ((n + group - 1) / group) } }
+            }
+        }
+    }
+    let l3 = number("hw.l3cachesize").flatMap { size -> Metric<UInt64> in
+        size == 0 ? .unavailable(.notApplicable) : .available(size)
+    }
+    return (l1, l2, l3)
+}

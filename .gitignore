@@ -1,0 +1,26 @@
+# SwiftPM and Xcode
+.build/
+.swiftpm/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+.DS_Store
+
+# Local distribution and profiling
+/dist/
+*.app/
+*.dSYM/
+*.trace/
+*.profraw
+*.profdata
+
+# Local telemetry, credentials and signing material
+app_history.db*
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.pfx
+*.cer
+*.mobileprovision
