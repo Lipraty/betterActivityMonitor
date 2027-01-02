@@ -129,9 +129,11 @@ struct ProcessCounters {
         return Double(info.numer) / Double(info.denom) / 1e9
     }()
 
-    func delta(_ key: KeyPath<Self, UInt64>, since old: Self?) -> Metric<UInt64> {
-        guard let old, self[keyPath: key] >= old[keyPath: key] else { return .unavailable(.temporarilyUnavailable) }
-        return .available(self[keyPath: key] - old[keyPath: key])
+    // A nonescaping getter lets Swift specialize each field access in the sampling loop.
+    func delta(_ field: (Self) -> UInt64, since old: Self?) -> Metric<UInt64> {
+        guard let old else { return .unavailable(.temporarilyUnavailable) }
+        let (change, reset) = field(self).subtractingReportingOverflow(field(old))
+        return reset ? .unavailable(.temporarilyUnavailable) : .available(change)
     }
 }
 

@@ -52,6 +52,25 @@ import Testing
     #expect(project().map { $0.id } == [.section(.apps)])
 }
 
+@Test @MainActor func tableSearchPreservesLocalizedMatchesAndPIDSubstrings() {
+    let labels = ["Agent.Browser", "café", "监视器", "a\0b", "helper", "straße"]
+    let jobs = labels.enumerated().map { index, label in
+        TableRow.service(LaunchdJob(label: label, domain: .system, pid: .available(Int32(8100 + index)),
+            lastExit: .unavailable(.notApplicable), state: .running, source: nil,
+            program: "/bin/worker", plistURL: nil, canStart: false))
+    }
+    var projection = TableProjection()
+    for query in ["BROWser", ".b", "cafe", "fé", "监视", "b", "strasse", "810", "102", "BIN/W", "system", "absent"] {
+        projection.query = query
+        let expected = labels.enumerated().compactMap { index, label in
+            let matches = label.localizedStandardContains(query) || "/bin/worker".localizedStandardContains(query)
+                || String(8100 + index).contains(query) || "system".contains(query)
+            return matches ? label : nil
+        }
+        #expect(projection.rows(jobs).map { $0.name }.sorted() == expected.sorted())
+    }
+}
+
 @Test func rejectsReusedPIDBeforeControllingOwnedChild() throws {
     let child = Process()
     child.executableURL = URL(fileURLWithPath: "/bin/sleep")
@@ -94,10 +113,18 @@ import Testing
 
 @Test func countersDoNotWrapOrLoseZero() {
     var raw = rusage_info_v6()
+    raw.ri_user_time = 3
+    raw.ri_system_time = 5
     raw.ri_diskio_bytesread = 100
+    raw.ri_energy_nj = UInt64.max - 7
     let old = ProcessCounters(raw)
+    raw.ri_user_time += 2
+    raw.ri_system_time += 9
     raw.ri_diskio_bytesread = 1
+    raw.ri_energy_nj = UInt64.max
     let next = ProcessCounters(raw)
+    #expect(next.delta(\.cpuTicks, since: old).value == 11)
+    #expect(next.delta(\.nanojoules, since: old).value == 7)
     #expect(next.delta(\.read, since: old).availability == .temporarilyUnavailable)
     #expect(next.delta(\.written, since: old).value == 0)
     #expect(next.delta(\.written, since: nil).availability == .temporarilyUnavailable)

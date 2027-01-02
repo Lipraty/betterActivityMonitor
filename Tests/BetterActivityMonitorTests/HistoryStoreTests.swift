@@ -108,6 +108,21 @@ struct HistoryStoreTests {
         }
     }
 
+    @Test("The same item can be recorded again after a successful flush")
+    func recordAfterFlush() throws {
+        try withTemporaryDatabase { url in
+            let store = try HistoryStore(url: url)
+            store.record(sample(key: "app", cpu: 1))
+            try store.flush()
+            store.record(sample(key: "app", cpu: 2))
+            store.record(sample(key: "app", cpu: 3))
+            try store.flush()
+            let saved = try HistoryStore(url: url).snapshot()
+            #expect(saved.count == 1)
+            #expect(saved.first?.cpuSeconds.value == 6)
+        }
+    }
+
     @Test("Clear drops committed and buffered history and persists a new start date")
     func clearAndRestart() throws {
         try withTemporaryDatabase { url in

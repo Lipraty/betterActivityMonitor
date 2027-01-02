@@ -280,16 +280,57 @@ enum TableRow {
         }
         return nil
     }
+}
 
-    @MainActor func matches(_ query: String) -> Bool {
-        if query.isEmpty { return true }
-        if name.localizedStandardContains(query) || path?.localizedStandardContains(query) == true { return true }
-        switch self {
+private struct RowSearch {
+    private let query: String
+    private let digits: Bool
+    private enum ASCIIField { case compare, noMatch, localized }
+    private let asciiField: ASCIIField
+
+    init(_ query: String) {
+        self.query = query
+        digits = query.utf8.allSatisfy { (48...57).contains($0) }
+        let language = query.isEmpty ? nil : Locale.current.language.languageCode?.identifier
+        if language != "en" && language != "zh" {
+            asciiField = .localized
+        } else if Self.printableASCII(query) {
+            asciiField = .compare
+        } else if query.unicodeScalars.contains(where: { (0x4E00...0x9FFF).contains($0.value) }) {
+            // A CJK ideograph cannot match a field containing only ASCII.
+            asciiField = .noMatch
+        } else {
+            asciiField = .localized
+        }
+    }
+
+    private static func printableASCII(_ text: String) -> Bool {
+        text.utf8.withContiguousStorageIfAvailable { bytes in
+            bytes.allSatisfy { (32...126).contains($0) }
+        } == true
+    }
+
+    private func contains(_ text: String) -> Bool {
+        // Keep Foundation's localized matching for diacritics, embedded NULs and other locales.
+        if asciiField != .localized && Self.printableASCII(text) {
+            guard asciiField == .compare else { return false }
+            return text.withCString { haystack in query.withCString { strcasestr(haystack, $0) != nil } }
+        }
+        return text.localizedStandardContains(query)
+    }
+
+    private func matchesPID(_ pid: pid_t) -> Bool {
+        digits && contains(String(pid))
+    }
+
+    @MainActor func matches(_ row: TableRow) -> Bool {
+        if contains(row.name) || row.path.map(contains) == true { return true }
+        switch row {
         case .process(let item, _):
-            return String(item.id.pid).contains(query) || item.metadata.account.name.localizedStandardContains(query)
-                || item.metadata.account.fullName.localizedStandardContains(query)
-        case .service(let job): return job.pid.value.map { String($0).contains(query) } == true || job.domain.specifier.contains(query)
-        case .startup(let app): return app.label.localizedStandardContains(query)
+            let account = item.metadata.account
+            return matchesPID(item.id.pid) || contains(account.name) || contains(account.fullName)
+        case .service(let job): return job.pid.value.map(matchesPID) == true || job.domain.specifier.contains(query)
+        case .startup(let app): return contains(app.label)
         default: return false
         }
     }
@@ -354,6 +395,7 @@ extension HistoryItem {
 
     private func ordered(_ items: [TableRow]) -> [TableRow] {
         guard items.count > 1 else { return items }
+        let column = column, ascending = ascending
         let keys = items.map { row in
             let process = row.process
             // A single-helper app displays the bundle name, not the helper executable.
@@ -364,13 +406,14 @@ extension HistoryItem {
                            number: column.numeric ? row.number(column) : nil,
                            text: column.numeric || column == .name ? nil : row.text(column))
         }
-        func less<T: Comparable>(_ a: T?, _ b: T?) -> Bool? {
-            if a == b { return nil }
-            guard let a else { return false }
-            guard let b else { return true }
-            return ascending ? a < b : a > b
-        }
-        let order = keys.indices.sorted { i, j in
+        // Capture only immutable keys and options to avoid a main-actor check per comparison.
+        let order = keys.indices.sorted { @Sendable i, j in
+            func less<T: Comparable>(_ a: T?, _ b: T?) -> Bool? {
+                if a == b { return nil }
+                guard let a else { return false }
+                guard let b else { return true }
+                return ascending ? a < b : a > b
+            }
             let lhs = keys[i], rhs = keys[j]
             if column.numeric {
                 if let answer = less(lhs.number, rhs.number) { return answer }
@@ -383,12 +426,14 @@ extension HistoryItem {
 
     mutating func rows(_ items: [TableRow]) -> [TableRow] {
         totalCount = items.count
-        let result = ordered(query.isEmpty ? items : items.filter { $0.matches(query) })
+        let search = RowSearch(query)
+        let result = ordered(query.isEmpty ? items : items.filter { search.matches($0) })
         matchedCount = result.count
         return result
     }
 
     mutating func processes(_ samples: [ProcessSample], page: Page, grouped: Bool, sessions: [String: [String]]) -> [TableRow] {
+        let search = RowSearch(query)
         var visible = [TableRow]()
         func append(_ items: [TableRow]) {
             for row in ordered(items) {
@@ -409,7 +454,7 @@ extension HistoryItem {
                 let session = sessions[user.name]?.joined(separator: ", ")
                 guard session != nil || uid == geteuid() else { continue }
                 totalCount += 1
-                let matches = query.isEmpty ? items : items.filter { TableRow.process($0, child: true).matches(query) }
+                let matches = query.isEmpty ? items : items.filter { search.matches(.process($0, child: true)) }
                 guard !matches.isEmpty else { continue }
                 matchedCount += 1
                 let name = Preferences.shared[.fullNames] == 1 ? user.fullName : user.name
@@ -419,7 +464,7 @@ extension HistoryItem {
         } else {
             let details = page == .details
             let filtered = query.isEmpty ? samples : samples.filter {
-                TableRow.process($0, child: details).matches(query)
+                search.matches(.process($0, child: details))
             }
             totalCount = samples.count
             matchedCount = filtered.count
