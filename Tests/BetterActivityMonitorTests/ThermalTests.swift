@@ -180,13 +180,22 @@ struct ThermalTests {
         )
         let addresses = (1...6).map { "10.0.0.\($0)" } + (1...6).map { "fe80::\($0)" }
         let wifiLink = WiFiLink(phyMode: "802.11be (Wi-Fi 7)", transmitRate: 1921, channel: "85 (6 GHz, 160 MHz)",
-                                signal: -32, noise: -97, security: "WPA3 Personal")
+                                signal: -32, noise: -97, security: "WPA3 Personal", transmitPower: 20)
         let wifiIface = InterfaceSample(id: "en1", name: "Wi-Fi", addresses: .available(addresses),
                                         receiveBytesPerSecond: rate, sendBytesPerSecond: rate,
-                                        wifi: wifiLink, isPhysical: true, isWiFi: true)
+                                        wifi: wifiLink, isPhysical: true, isWiFi: true,
+                                        macAddress: "aa:bb:cc:dd:ee:ff", mtu: 1500,
+                                        totalReceivedBytes: .available(2_147_483_648), totalSentBytes: .available(1_073_741_824),
+                                        receiveErrors: 0, sendErrors: 0, drops: 0)
         let ethIface = InterfaceSample(id: "en0", name: "Ethernet", addresses: .available(["192.168.1.2"]),
                                        receiveBytesPerSecond: rate, sendBytesPerSecond: rate,
-                                       wifi: nil, isPhysical: true, isWiFi: false)
+                                       wifi: nil, isPhysical: true, isWiFi: false,
+                                       hardwareModel: "Realtek 8127 (10 GbE)", macAddress: "11:22:33:44:55:66",
+                                       mtu: 9000, linkSpeedBitsPerSecond: 10_000_000_000,
+                                       mediaSubType: "10Gbase-T", mediaOptions: ["full-duplex"],
+                                       gateway: "192.168.1.1", dnsServers: ["192.168.1.1"],
+                                       totalReceivedBytes: .available(10_737_418_240), totalSentBytes: .available(5_368_709_120),
+                                       receiveErrors: 0, sendErrors: 0, drops: 0)
         let sample = SystemSample(
             cpu: cpu, memory: memory, disks: [disk], interfaces: [ethIface, wifiIface], gpu: gpu,
             diskReadBytesPerSecond: rate, diskWriteBytesPerSecond: rate,
@@ -198,7 +207,7 @@ struct ThermalTests {
         let timeline = Timeline()
         timeline.append(snapshot)
         let view = PerformanceView(timeline: timeline)
-        view.frame = NSRect(x: 0, y: 0, width: 640, height: 540)
+        view.frame = NSRect(x: 0, y: 0, width: 720, height: 600)
 
         func visibleLabels() -> [String] {
             func collect(_ node: NSView) -> [String] {
@@ -217,12 +226,39 @@ struct ThermalTests {
         #expect(visibleLabels().contains("39.0 °C"))
 
         view.update(snapshot, target: .network("en1"))
-        #expect(visibleLabels().contains("46.6 °C"))
+        let wifiLabels = visibleLabels()
+        #expect(wifiLabels.contains("46.6 °C"))
+        #expect(wifiLabels.contains("65 dB"))
+        #expect(wifiLabels.contains("20 mW"))
+        #expect(wifiLabels.contains("2.0 GiB"))
 
         view.update(snapshot, target: .network("en0"))
-        #expect(!visibleLabels().contains("46.6 °C"))
+        let ethLabels = visibleLabels()
+        #expect(!ethLabels.contains("46.6 °C"))
+        #expect(ethLabels.contains("Realtek 8127 (10 GbE) · en0"))
+        #expect(ethLabels.contains("9000"))
+        #expect(ethLabels.contains("192.168.1.1"))
+        #expect(ethLabels.contains("11:22:33:44:55:66"))
+        #expect(ethLabels.contains("10.0 GiB"))
+        #expect(ethLabels.contains("5.0 GiB"))
+        #expect(ethLabels.contains("0 / 0"))
 
         view.update(snapshot, target: .gpu)
         #expect(visibleLabels().contains("48.5 °C"))
+    }
+
+    @Test("Link speed and media description format Ethernet speeds cleanly without 32-bit overflow")
+    func formatNetworkLinkDetails() {
+        #expect(InterfaceSample.formatLinkSpeed(10_000_000_000) == "10 Gbps")
+        #expect(InterfaceSample.formatLinkSpeed(2_500_000_000) == "2.5 Gbps")
+        #expect(InterfaceSample.formatLinkSpeed(1_000_000_000) == "1 Gbps")
+        #expect(InterfaceSample.formatLinkSpeed(100_000_000) == "100 Mbps")
+        #expect(InterfaceSample.linkDescription(speedBps: 10_000_000_000, mediaSubType: "10Gbase-T",
+                                                mediaOptions: ["full-duplex"], chinese: false) == "10 Gbps (10Gbase-T, Full Duplex)")
+        #expect(InterfaceSample.linkDescription(speedBps: 10_000_000_000, mediaSubType: "10Gbase-T",
+                                                mediaOptions: ["full-duplex"], chinese: true) == "10 Gbps（10Gbase-T，全双工）")
+        #expect(InterfaceSample.linkDescription(speedBps: nil, mediaSubType: "autoselect",
+                                                mediaOptions: [], chinese: false) == nil)
+        #expect(WiFiLink(phyMode: nil, transmitRate: 0, channel: nil, signal: -35, noise: -95, security: nil).snr == 60)
     }
 }

@@ -7,8 +7,8 @@ final class PerformanceView: NSView {
     private let secondary: LabeledPlot
     private let compositionTitle = NSTextField.label(size: 11.5, color: .secondaryLabelColor)
     private let composition = CompositionBar()
-    private let highlights = (0..<7).map { _ in Fact(large: true) }
-    private let details = (0..<16).map { _ in Fact(large: false) }
+    private let highlights = (0..<8).map { _ in Fact(large: true) }
+    private let details = (0..<20).map { _ in Fact(large: false) }
     private var detailCount = 0
     private var highlightRows = 0
     var onMenu: (() -> NSMenu?)?
@@ -58,7 +58,7 @@ final class PerformanceView: NSView {
         let resource = primary.chart.resource
         let gap: CGFloat = width < 560 ? 16 : 34
         let leftWidth: CGFloat = switch resource {
-        case .network: min(180, floor(width * 0.33))
+        case .network: min(290, floor(width * 0.45))
         case .cpu: min(290, floor(width * 0.48))
         case .memory: min(356, floor(width * 0.53))
         default: min(330, floor(width * 0.48))
@@ -106,8 +106,8 @@ final class PerformanceView: NSView {
             details[detailCount].show(title, value, format, hint: hint)
             detailCount += 1
         }
-        func temperatureDetail(_ title: String, _ metric: Metric<ThermalReading>) {
-            let hint: String? = metric.value.map { reading in
+        func thermalHint(_ metric: Metric<ThermalReading>) -> String? {
+            metric.value.map { reading in
                 if reading.sensorCount > 1 {
                     return tr("Average of \(reading.sensorCount) sensors (\(Format.temperature(reading.minCelsius)) – \(Format.temperature(reading.maxCelsius)))",
                               "\(reading.sensorCount) 路传感器均值（\(Format.temperature(reading.minCelsius)) – \(Format.temperature(reading.maxCelsius))）")
@@ -117,7 +117,9 @@ final class PerformanceView: NSView {
                 }
                 return Format.temperature(reading.celsius)
             }
-            detail(title, metric, hint: hint) { Format.temperature($0.celsius) }
+        }
+        func temperatureKey(_ position: Int, _ metric: Metric<ThermalReading>) {
+            key(position, tr("Temperature", "温度"), metric, { Format.temperature($0.celsius) }, hint: thermalHint(metric))
         }
         func hardware(_ value: Metric<String>) {
             model.show(value.value ?? "—", hint: value.availability.explanation ?? value.value)
@@ -135,6 +137,7 @@ final class PerformanceView: NSView {
             primary.show(target, title, c.percent.map(Format.percent))
             key(0, tr("Utilization", "使用率"), c.percent, Format.percent)
             key(1, tr("Kernel time", "内核时间"), c.kernelPercent, Format.percent)
+            temperatureKey(2, c.temperature)
             key(3, tr("Processes", "进程数"), .available(snapshot.processes.count), String.init)
             key(4, tr("Threads", "线程数"), c.threads, String.init)
             key(5, tr("Open files", "打开的文件"), c.openFiles, String.init,
@@ -155,7 +158,6 @@ final class PerformanceView: NSView {
             detail(tr("L2 cache", "二级缓存"), c.l2Bytes, Format.bytes)
             if c.l3Bytes.availability != .unsupported { detail(tr("L3 cache", "三级缓存"), c.l3Bytes, Format.bytes) }
             detail(tr("Load average", "平均负载"), c.loadAverage) { $0.map { String(format: "%.2f", $0) }.joined(separator: ", ") }
-            temperatureDetail(tr("Temperature", "温度"), c.temperature)
             detail(tr("Sampling time", "采样耗时"), .available(snapshot.sampleMilliseconds)) { Format.decimal($0) + " ms" }
         case .memory:
             let m = sample.memory
@@ -171,6 +173,7 @@ final class PerformanceView: NSView {
             key(3, tr("Cached", "已缓存"), m.cachedBytes, Format.bytes)
             key(4, tr("Wired memory", "联动内存"), m.wiredBytes, Format.bytes)
             key(5, tr("App memory", "App 内存"), m.appBytes, Format.bytes)
+            temperatureKey(6, m.temperature)
             let pressure = m.pressure.map { level in
                 switch level {
                 case .normal: tr("Normal", "正常")
@@ -185,7 +188,6 @@ final class PerformanceView: NSView {
             detail(tr("Active", "活跃内存"), m.activeBytes, Format.bytes)
             detail(tr("Purgeable", "可清除"), m.purgeableBytes, Format.bytes)
             detail(tr("Free", "空闲"), m.freeBytes, Format.bytes)
-            temperatureDetail(tr("Temperature", "温度"), m.temperature)
         case .disk:
             let disk = sample.disks.first { $0.id == target.diskID }
             let read = disk?.readBytesPerSecond ?? sample.diskReadBytesPerSecond
@@ -200,30 +202,67 @@ final class PerformanceView: NSView {
                 secondary.show(target, title, latency, series: .response)
                 hasSecondary = secondary.chart.hasRateSamples
                 key(2, title, latency) { $0 }
+                temperatureKey(3, disk.temperature)
                 detail(tr("Medium", "介质"), disk.medium) { $0 }
                 detail(tr("Connection", "连接方式"), disk.connection) { $0 }
                 detail(tr("Reads per second", "每秒读取次数"), disk.readIOPS, Format.decimal)
                 detail(tr("Writes per second", "每秒写入次数"), disk.writeIOPS, Format.decimal)
-                temperatureDetail(tr("Temperature", "温度"), disk.temperature)
             }
         case .network:
             let adapter = sample.interfaces.first { $0.id == target.interfaceID }
             let received = adapter?.receiveBytesPerSecond ?? sample.networkReceiveBytesPerSecond
             let sent = adapter?.sendBytesPerSecond ?? sample.networkSendBytesPerSecond
-            model.show(adapter?.id ?? "")
+            let adapterSubtitle = [adapter?.hardwareModel, adapter?.id].compactMap { $0 }.joined(separator: " · ")
+            model.show(adapterSubtitle, hint: adapterSubtitle.isEmpty ? nil : adapterSubtitle)
             primary.show(target, tr("Receive  ·  Dashed: send", "接收  ·  虚线：发送"), target.reading(sample).map(Resource.throughput))
             key(0, tr("Send", "发送"), sent, Resource.throughput)
+            if let adapter, adapter.totalSentBytes.value != nil {
+                key(1, tr("Total sent", "累计发送"), adapter.totalSentBytes, Format.bytes)
+            }
             key(2, tr("Receive", "接收"), received, Resource.throughput)
+            if let adapter, adapter.totalReceivedBytes.value != nil {
+                key(3, tr("Total received", "累计接收"), adapter.totalReceivedBytes, Format.bytes)
+            }
             if let adapter {
+                let isWiFi = adapter.isWiFi || adapter.wifi != nil
+                if isWiFi { temperatureKey(4, sample.wifiTemperature) }
+                if let link = InterfaceSample.linkDescription(
+                    speedBps: adapter.linkSpeedBitsPerSecond, mediaSubType: adapter.mediaSubType,
+                    mediaOptions: adapter.mediaOptions, chinese: Preferences.shared.chinese
+                ) {
+                    detail(tr("Link speed", "链路速率"), .available(link)) { $0 }
+                }
                 if let wifi = adapter.wifi {
                     if let mode = wifi.phyMode { detail(tr("PHY mode", "PHY 模式"), .available(mode)) { $0 } }
                     if wifi.transmitRate > 0 { detail(tr("Tx rate", "传输速率"), .available(wifi.transmitRate)) { String(format: "%.0f Mbps", $0) } }
                     if let channel = wifi.channel { detail(tr("Channel", "信道"), .available(channel)) { $0 } }
-                    if wifi.signal < 0 { detail(tr("Signal / Noise", "信号 / 噪声"), .available("\(wifi.signal) / \(wifi.noise) dBm")) { $0 } }
+                    if wifi.signal < 0 {
+                        detail(tr("Signal / Noise", "信号 / 噪声"), .available("\(wifi.signal) / \(wifi.noise) dBm")) { $0 }
+                        if let snr = wifi.snr {
+                            detail(tr("SNR", "信噪比"), .available(snr)) { "\($0) dB" }
+                        }
+                    }
+                    if wifi.transmitPower > 0 {
+                        detail(tr("Tx power", "发射功率"), .available(wifi.transmitPower)) { "\($0) mW" }
+                    }
                     if let security = wifi.security { detail(tr("Security", "安全性"), .available(security)) { $0 } }
                 }
-                if adapter.isWiFi || adapter.wifi != nil {
-                    temperatureDetail(tr("Temperature", "温度"), sample.wifiTemperature)
+                if let mtu = adapter.mtu {
+                    detail("MTU", .available(mtu), String.init)
+                }
+                if let rxErr = adapter.receiveErrors, let txErr = adapter.sendErrors, let drops = adapter.drops {
+                    let errorHint = tr("RX errors: \(rxErr) · TX errors: \(txErr) · Drops: \(drops)",
+                                       "接收错误：\(rxErr) · 发送错误：\(txErr) · 丢包：\(drops)")
+                    detail(tr("Errors / Drops", "错误 / 丢包"), .available("\(rxErr + txErr) / \(drops)"), hint: errorHint) { $0 }
+                }
+                if let gateway = adapter.gateway {
+                    detail(tr("Gateway", "网关"), .available(gateway)) { $0 }
+                }
+                if !adapter.dnsServers.isEmpty {
+                    detail("DNS", .available(adapter.dnsServers.joined(separator: ", "))) { $0 }
+                }
+                if let mac = adapter.macAddress {
+                    detail(tr("MAC address", "MAC 地址"), .available(mac)) { $0 }
                 }
                 for isIPv6 in [false, true] {
                     let title = isIPv6 ? tr("IPv6 address", "IPv6 地址") : tr("IPv4 address", "IPv4 地址")
@@ -254,6 +293,7 @@ final class PerformanceView: NSView {
                 hasSecondary = true
             }
             key(0, tr("Utilization", "使用率"), gpu.percent, Format.percent)
+            temperatureKey(1, gpu.temperature)
             key(2, memory, gpu.usedBytes, Format.bytes)
             if gpu.isUnified, gpu.allocatedBytes.value != nil {
                 key(3, tr("Allocated memory", "已分配统一内存"), gpu.allocatedBytes, Format.bytes,
@@ -263,7 +303,6 @@ final class PerformanceView: NSView {
             if gpu.coreCount.value != nil { detail(tr("GPU cores", "GPU 核心"), gpu.coreCount, String.init) }
             detail(tr("Renderer", "渲染器"), gpu.rendererPercent, Format.percent)
             detail(tr("Tiler", "分块器"), gpu.tilerPercent, Format.percent)
-            temperatureDetail(tr("Temperature", "温度"), gpu.temperature)
             if !gpu.isUnified { detail(tr("Video memory", "显存"), gpu.totalBytes, Format.bytes) }
         }
         if changedTitle || previousDetails != detailCount || previousRows != highlightRows || secondary.isHidden == hasSecondary {

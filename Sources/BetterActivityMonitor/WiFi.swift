@@ -9,6 +9,22 @@ struct WiFiLink: Equatable, Sendable {
     let signal: Int
     let noise: Int
     let security: String?
+    let transmitPower: Int
+
+    init(phyMode: String?, transmitRate: Double, channel: String?,
+         signal: Int, noise: Int, security: String?, transmitPower: Int = 0) {
+        self.phyMode = phyMode
+        self.transmitRate = transmitRate
+        self.channel = channel
+        self.signal = signal
+        self.noise = noise
+        self.security = security
+        self.transmitPower = transmitPower
+    }
+
+    var snr: Int? {
+        signal < 0 && noise < 0 ? signal - noise : nil
+    }
 
     static func phyMode(_ mode: CWPHYMode, band: CWChannelBand?) -> String? {
         switch mode {
@@ -96,7 +112,8 @@ final class WiFiSampler {
             transmitRate: interface.transmitRate(),
             channel: channel.map { WiFiLink.channel($0.channelNumber, band: $0.channelBand, width: $0.channelWidth) },
             signal: interface.rssiValue(), noise: interface.noiseMeasurement(),
-            security: WiFiLink.security(interface.security())
+            security: WiFiLink.security(interface.security()),
+            transmitPower: interface.transmitPower()
         )
     }
 }

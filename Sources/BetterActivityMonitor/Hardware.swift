@@ -151,10 +151,18 @@ final class HardwareSampler {
             let received = delta(.available(current.ifi_ibytes), previous?.received, elapsed)
             let sent = delta(.available(current.ifi_obytes), previous?.sent, elapsed)
             next[name] = (current.ifi_ibytes, current.ifi_obytes)
+            let details = configuration.details(for: name)
             rows.append(InterfaceSample(
                 id: name, name: configuration.name(name), addresses: configuration.addresses(name),
                 receiveBytesPerSecond: received.rate(elapsed), sendBytesPerSecond: sent.rate(elapsed),
-                wifi: links[name], isPhysical: configuration.isPhysical(name), isWiFi: configuration.isWiFi(name)
+                wifi: links[name], isPhysical: configuration.isPhysical(name), isWiFi: configuration.isWiFi(name),
+                hardwareModel: details.hardwareModel, macAddress: details.macAddress,
+                mtu: current.ifi_mtu > 0 ? current.ifi_mtu : nil,
+                linkSpeedBitsPerSecond: details.linkSpeedBitsPerSecond,
+                mediaSubType: details.mediaSubType, mediaOptions: details.mediaOptions,
+                gateway: details.gateway, dnsServers: details.dnsServers,
+                totalReceivedBytes: .available(current.ifi_ibytes), totalSentBytes: .available(current.ifi_obytes),
+                receiveErrors: current.ifi_ierrors, sendErrors: current.ifi_oerrors, drops: current.ifi_iqdrops
             ))
         }
         interfaceCounters = next
@@ -311,9 +319,20 @@ struct DiskState {
 /// IFF_RUNNING indicates allocated resources, even on unplugged adapters. Consult
 /// configd for carrier state and addresses; only rebuild them when its keys change.
 private final class NetworkConfiguration {
+    struct InterfaceDetails {
+        var hardwareModel: String?
+        var macAddress: String?
+        var linkSpeedBitsPerSecond: UInt64?
+        var mediaSubType: String?
+        var mediaOptions: [String] = []
+        var gateway: String?
+        var dnsServers: [String] = []
+    }
+
     private static let logger = Logger(subsystem: "app.betteractivitymonitor", category: "network")
     private let patterns = ["State:/Network/Interface/[^/]+/(IPv4|IPv6|Link)",
-                            "State:/Network/Service/[^/]+/(IPv4|IPv6)"] as CFArray
+                            "State:/Network/Service/[^/]+/(IPv4|IPv6|DNS)",
+                            "State:/Network/Global/(IPv4|DNS)"] as CFArray
     private let store = SCDynamicStoreCreate(nil, "BetterActivityMonitor" as CFString, nil, nil)
     private var watching = false
     private var inactive: Set<String> = []
@@ -321,6 +340,7 @@ private final class NetworkConfiguration {
     private var names: [String: String] = [:]
     private var physical: Set<String> = []
     private var wifiInterfaces: Set<String> = []
+    private var detailsByName: [String: InterfaceDetails] = [:]
 
     init() {
         if let store { watching = SCDynamicStoreSetNotificationKeys(store, nil, patterns) }
@@ -338,26 +358,76 @@ private final class NetworkConfiguration {
         var names = services.byInterface
         physical = services.physical
         wifiInterfaces = services.wifi
+        var details = services.details
+        for (id, hw) in controllerHardware() {
+            var entry = details[id] ?? InterfaceDetails()
+            entry.hardwareModel = hw.model
+            entry.linkSpeedBitsPerSecond = hw.linkSpeed
+            details[id] = entry
+        }
+
         var addresses: [String: [String]] = [:]
+        var serviceToInterface: [String: String] = [:]
+        var serviceDNS: [String: [String]] = [:]
+        var primaryInterface: String?
+        var globalDNS: [String] = []
+
         for (key, values) in states {
             let components = key.split(separator: "/")
-            guard components.count == 5 else { continue }
-            let name = String(components[3])
-            if components[2] == "Service" {
-                if let interface = values["InterfaceName"] as? String, let service = services.byID[name] {
-                    names[interface] = service
+            guard components.count >= 4 else { continue }
+            if components[2] == "Global" {
+                if components[3] == "IPv4", let iface = values["PrimaryInterface"] as? String {
+                    primaryInterface = iface
+                } else if components[3] == "DNS", let servers = values["ServerAddresses"] as? [String] {
+                    globalDNS = servers
                 }
                 continue
             }
-            if values["Active"] as? Bool == false { inactive.insert(name) }
+            guard components.count == 5 else { continue }
+            let target = String(components[3])
+            if components[2] == "Service" {
+                if components[4] == "DNS" {
+                    if let servers = values["ServerAddresses"] as? [String], !servers.isEmpty {
+                        serviceDNS[target] = servers
+                    }
+                    continue
+                }
+                if let interface = values["InterfaceName"] as? String {
+                    serviceToInterface[target] = interface
+                    if let service = services.byID[target] { names[interface] = service }
+                    if let router = values["Router"] as? String, !router.isEmpty {
+                        var entry = details[interface] ?? InterfaceDetails()
+                        // Prefer an IPv4 router over a link-local IPv6 sentinel (e.g. "fe80::").
+                        if components[4] == "IPv4" || entry.gateway == nil {
+                            if !router.hasPrefix("fe80::") || entry.gateway == nil { entry.gateway = router }
+                        }
+                        details[interface] = entry
+                    }
+                }
+                continue
+            }
+            if values["Active"] as? Bool == false { inactive.insert(target) }
             guard let ips = values["Addresses"] as? [String], !ips.isEmpty else { continue }
             if components[4] == "IPv4" {
-                addresses[name, default: []].insert(contentsOf: ips, at: 0)
+                addresses[target, default: []].insert(contentsOf: ips, at: 0)
             } else {
-                addresses[name, default: []].append(contentsOf: ips)
+                addresses[target, default: []].append(contentsOf: ips)
             }
         }
+        for (serviceID, servers) in serviceDNS {
+            if let interface = serviceToInterface[serviceID] {
+                var entry = details[interface] ?? InterfaceDetails()
+                entry.dnsServers = servers
+                details[interface] = entry
+            }
+        }
+        if let primaryInterface, !globalDNS.isEmpty {
+            var entry = details[primaryInterface] ?? InterfaceDetails()
+            if entry.dnsServers.isEmpty { entry.dnsServers = globalDNS }
+            details[primaryInterface] = entry
+        }
         addressesByName = addresses
+        detailsByName = details
         if names != self.names {
             Self.logger.info("interface_names_changed named=\(names.count, privacy: .public) services=\(services.byID.count, privacy: .public)")
             self.names = names
@@ -372,11 +442,14 @@ private final class NetworkConfiguration {
         kSCNetworkInterfaceTypeBluetooth as String,
     ]
 
-    private func configuredServices() -> (byInterface: [String: String], byID: [String: String], physical: Set<String>, wifi: Set<String>) {
+    private func configuredServices() -> (byInterface: [String: String], byID: [String: String],
+                                          physical: Set<String>, wifi: Set<String>,
+                                          details: [String: InterfaceDetails]) {
         var byInterface: [String: String] = [:]
         var byID: [String: String] = [:]
         var physical: Set<String> = []
         var wifi: Set<String> = []
+        var details: [String: InterfaceDetails] = [:]
         for interface in SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] ?? [] {
             guard let id = SCNetworkInterfaceGetBSDName(interface) as String? else { continue }
             byInterface[id] = SCNetworkInterfaceGetLocalizedDisplayName(interface) as String?
@@ -384,12 +457,21 @@ private final class NetworkConfiguration {
                 if Self.physicalTypes.contains(type) { physical.insert(id) }
                 if type == (kSCNetworkInterfaceTypeIEEE80211 as String) { wifi.insert(id) }
             }
+            var entry = InterfaceDetails()
+            entry.macAddress = SCNetworkInterfaceGetHardwareAddressString(interface) as String?
+            var activeMedia: Unmanaged<CFDictionary>?
+            if SCNetworkInterfaceCopyMediaOptions(interface, nil, &activeMedia, nil, false),
+               let dict = activeMedia?.takeRetainedValue() as? [String: Any] {
+                entry.mediaSubType = dict[kSCPropNetEthernetMediaSubType as String] as? String
+                entry.mediaOptions = dict[kSCPropNetEthernetMediaOptions as String] as? [String] ?? []
+            }
+            details[id] = entry
         }
         guard let preferences = SCPreferencesCreate(nil, "BetterActivityMonitor" as CFString, nil),
               let location = SCNetworkSetCopyCurrent(preferences),
               let services = SCNetworkSetCopyServices(location) as? [SCNetworkService] else {
             Self.logger.notice("network_services_unavailable error=\(SCError(), privacy: .public)")
-            return (byInterface, byID, physical, wifi)
+            return (byInterface, byID, physical, wifi, details)
         }
         for service in services {
             guard let name = SCNetworkServiceGetName(service) as String? else { continue }
@@ -397,10 +479,39 @@ private final class NetworkConfiguration {
             if let interface = SCNetworkServiceGetInterface(service),
                let id = SCNetworkInterfaceGetBSDName(interface) as String? { byInterface[id] = name }
         }
-        return (byInterface, byID, physical, wifi)
+        return (byInterface, byID, physical, wifi, details)
+    }
+
+    private func controllerHardware() -> [String: (model: String?, linkSpeed: UInt64?)] {
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IONetworkInterface"), &iterator) == KERN_SUCCESS else {
+            return [:]
+        }
+        defer { IOObjectRelease(iterator) }
+        var result: [String: (model: String?, linkSpeed: UInt64?)] = [:]
+        while case let service = IOIteratorNext(iterator), service != 0 {
+            defer { IOObjectRelease(service) }
+            guard let bsd = text(property(service, "BSD Name")).value else { continue }
+            var parent: io_registry_entry_t = 0
+            guard IORegistryEntryGetParentEntry(service, kIOServicePlane, &parent) == KERN_SUCCESS else { continue }
+            defer { IOObjectRelease(parent) }
+            let vendor = text(property(parent, "IOVendor")).value
+            let model = text(property(parent, "IOModel")).value
+            let combined: String? = switch (vendor, model) {
+            case (let v?, let m?): m.localizedCaseInsensitiveContains(v) ? m : "\(v) \(m)"
+            case (nil, let m?): m
+            case (let v?, nil): v
+            case (nil, nil): nil
+            }
+            let speed = (property(parent, "IOLinkSpeed") as? NSNumber)?.uint64Value
+            result[bsd] = (combined, speed.flatMap { $0 > 0 ? $0 : nil })
+        }
+        return result
     }
 
     func name(_ id: String) -> String? { names[id] }
+
+    func details(for id: String) -> InterfaceDetails { detailsByName[id] ?? InterfaceDetails() }
 
     func isWiFi(_ id: String) -> Bool { wifiInterfaces.contains(id) }
 

@@ -91,21 +91,53 @@ struct DiskSample: Identifiable, Sendable {
 struct InterfaceSample: Identifiable, Sendable {
     let id: String
     let name: String?
+    let hardwareModel: String?
+    let macAddress: String?
+    let mtu: UInt32?
+    let linkSpeedBitsPerSecond: UInt64?
+    let mediaSubType: String?
+    let mediaOptions: [String]
+    let gateway: String?
+    let dnsServers: [String]
     let addresses: Metric<[String]>
     let receiveBytesPerSecond: Metric<Double>
     let sendBytesPerSecond: Metric<Double>
+    let totalReceivedBytes: Metric<UInt64>
+    let totalSentBytes: Metric<UInt64>
+    let receiveErrors: UInt64?
+    let sendErrors: UInt64?
+    let drops: UInt64?
     let wifi: WiFiLink?
     let isPhysical: Bool
     let isWiFi: Bool
 
     init(id: String, name: String?, addresses: Metric<[String]>,
          receiveBytesPerSecond: Metric<Double>, sendBytesPerSecond: Metric<Double>,
-         wifi: WiFiLink?, isPhysical: Bool? = nil, isWiFi: Bool? = nil) {
+         wifi: WiFiLink?, isPhysical: Bool? = nil, isWiFi: Bool? = nil,
+         hardwareModel: String? = nil, macAddress: String? = nil, mtu: UInt32? = nil,
+         linkSpeedBitsPerSecond: UInt64? = nil, mediaSubType: String? = nil, mediaOptions: [String] = [],
+         gateway: String? = nil, dnsServers: [String] = [],
+         totalReceivedBytes: Metric<UInt64> = .unavailable(.temporarilyUnavailable),
+         totalSentBytes: Metric<UInt64> = .unavailable(.temporarilyUnavailable),
+         receiveErrors: UInt64? = nil, sendErrors: UInt64? = nil, drops: UInt64? = nil) {
         self.id = id
         self.name = name
+        self.hardwareModel = hardwareModel
+        self.macAddress = macAddress
+        self.mtu = mtu
+        self.linkSpeedBitsPerSecond = linkSpeedBitsPerSecond
+        self.mediaSubType = mediaSubType
+        self.mediaOptions = mediaOptions
+        self.gateway = gateway
+        self.dnsServers = dnsServers
         self.addresses = addresses
         self.receiveBytesPerSecond = receiveBytesPerSecond
         self.sendBytesPerSecond = sendBytesPerSecond
+        self.totalReceivedBytes = totalReceivedBytes
+        self.totalSentBytes = totalSentBytes
+        self.receiveErrors = receiveErrors
+        self.sendErrors = sendErrors
+        self.drops = drops
         self.wifi = wifi
         self.isPhysical = isPhysical ?? !Self.isVirtualName(id)
         self.isWiFi = isWiFi ?? (wifi != nil)
@@ -115,6 +147,41 @@ struct InterfaceSample: Identifiable, Sendable {
         let prefix = id.prefix(while: { !$0.isNumber })
         return ["utun", "ipsec", "ppp", "awdl", "llw", "anpi", "anri", "nan", "ap",
                 "bridge", "vmenet", "gif", "stf", "lo", "feth", "pktap", "iptap"].contains(prefix)
+    }
+
+    static func formatLinkSpeed(_ bitsPerSecond: UInt64) -> String {
+        switch bitsPerSecond {
+        case 1_000_000_000...:
+            let gbps = Double(bitsPerSecond) / 1_000_000_000
+            return gbps.truncatingRemainder(dividingBy: 1) == 0 ? "\(Int(gbps)) Gbps" : String(format: "%.1f Gbps", gbps)
+        case 1_000_000...:
+            return "\(bitsPerSecond / 1_000_000) Mbps"
+        case 1_000...:
+            return "\(bitsPerSecond / 1_000) Kbps"
+        default:
+            return "\(bitsPerSecond) bps"
+        }
+    }
+
+    static func linkDescription(speedBps: UInt64?, mediaSubType: String?, mediaOptions: [String], chinese: Bool) -> String? {
+        let speed = speedBps.flatMap { $0 > 0 ? formatLinkSpeed($0) : nil }
+        let subType = mediaSubType.flatMap { raw -> String? in
+            let lowered = raw.lowercased()
+            return (lowered.isEmpty || lowered == "autoselect" || lowered == "none") ? nil : raw
+        }
+        let duplex: String? = if mediaOptions.contains("full-duplex") {
+            chinese ? "全双工" : "Full Duplex"
+        } else if mediaOptions.contains("half-duplex") {
+            chinese ? "半双工" : "Half Duplex"
+        } else { nil }
+        let parts = [subType, duplex].compactMap { $0 }
+        let detail = parts.joined(separator: chinese ? "，" : ", ")
+        switch (speed, detail.isEmpty ? nil : detail) {
+        case (let s?, let d?): return chinese ? "\(s)（\(d)）" : "\(s) (\(d))"
+        case (let s?, nil): return s
+        case (nil, let d?): return d
+        case (nil, nil): return nil
+        }
     }
 }
 
