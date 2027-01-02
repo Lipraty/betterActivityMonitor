@@ -8,9 +8,10 @@ final class PerformanceView: NSView {
     private let compositionTitle = NSTextField.label(size: 11.5, color: .secondaryLabelColor)
     private let composition = CompositionBar()
     private let highlights = (0..<7).map { _ in Fact(large: true) }
-    private let details = (0..<8).map { _ in Fact(large: false) }
+    private let details = (0..<13).map { _ in Fact(large: false) }
     private var detailCount = 0
     private var highlightRows = 0
+    var onMenu: (() -> NSMenu?)?
     override var isFlipped: Bool { true }
 
     init(timeline: Timeline) {
@@ -23,6 +24,8 @@ final class PerformanceView: NSView {
     }
 
     required init?(coder: NSCoder) { nil }
+
+    override func menu(for event: NSEvent) -> NSMenu? { onMenu?() }
 
     override func layout() {
         super.layout()
@@ -82,7 +85,7 @@ final class PerformanceView: NSView {
         let sample = snapshot.system
         let resource = target.resource
         let name = target.title(in: sample)
-        let title = resource == .network ? resource.title : name
+        let title = target.interfaceName(in: sample) ?? (resource == .network ? resource.title : name)
         let changedTitle = heading.stringValue != title
         let previousDetails = detailCount
         let previousRows = highlightRows
@@ -156,6 +159,8 @@ final class PerformanceView: NSView {
                 case .critical: tr("Critical", "严重")
                 }
             }
+            if m.manufacturer.value != nil { detail(tr("Manufacturer", "制造商"), m.manufacturer) { $0 } }
+            if m.type.value != nil { detail(tr("Type", "类型"), m.type) { $0 } }
             detail(tr("Memory pressure", "内存压力"), pressure) { $0 }
             detail(tr("Pressure level", "压力水平"), m.pressurePercent, Format.percent)
             detail(tr("Active", "活跃内存"), m.activeBytes, Format.bytes)
@@ -189,6 +194,13 @@ final class PerformanceView: NSView {
             key(0, tr("Send", "发送"), sent, Resource.throughput)
             key(2, tr("Receive", "接收"), received, Resource.throughput)
             if let adapter {
+                if let wifi = adapter.wifi {
+                    if let mode = wifi.phyMode { detail(tr("PHY mode", "PHY 模式"), .available(mode)) { $0 } }
+                    if wifi.transmitRate > 0 { detail(tr("Tx rate", "传输速率"), .available(wifi.transmitRate)) { String(format: "%.0f Mbps", $0) } }
+                    if let channel = wifi.channel { detail(tr("Channel", "信道"), .available(channel)) { $0 } }
+                    if wifi.signal < 0 { detail(tr("Signal / Noise", "信号 / 噪声"), .available("\(wifi.signal) / \(wifi.noise) dBm")) { $0 } }
+                    if let security = wifi.security { detail(tr("Security", "安全性"), .available(security)) { $0 } }
+                }
                 for isIPv6 in [false, true] {
                     let title = isIPv6 ? tr("IPv6 address", "IPv6 地址") : tr("IPv4 address", "IPv4 地址")
                     let matches = adapter.addresses.value?.filter { $0.contains(":") == isIPv6 } ?? []

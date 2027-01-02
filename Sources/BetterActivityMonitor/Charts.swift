@@ -46,6 +46,25 @@ enum Resource: Int, CaseIterable {
     }
 }
 
+extension CoreTier {
+    @MainActor var title: String {
+        switch name {
+        case "Super": tr("Super cores", "超级核心")
+        case "Performance": tr("Performance cores", "性能核心")
+        case "Efficiency": tr("Efficiency cores", "能效核心")
+        default: name
+        }
+    }
+
+    var color: NSColor {
+        switch name {
+        case "Super": .systemIndigo
+        case "Efficiency": .systemGreen
+        default: .systemTeal
+        }
+    }
+}
+
 /// One canvas for a full grid of logical processors. No timers, point arrays or view trees per core.
 final class HistoryChart: NSView {
     var timeline: Timeline?
@@ -58,6 +77,7 @@ final class HistoryChart: NSView {
     var diskID: UInt64?
     var interfaceID: String?
     private static let dash: [CGFloat] = [5, 4]
+    private static let tierHeading: CGFloat = 22
     // A single set of paths serves every core. Rebuild only when the layout changes.
     private struct Grid {
         let size: CGSize
@@ -158,29 +178,49 @@ final class HistoryChart: NSView {
         guard let context = NSGraphicsContext.current?.cgContext, let timeline, timeline.count > 0 else { return }
         let rect = bounds
         guard rect.width > 0, rect.height > 0 else { return }
-        let cores = timeline[timeline.count - 1].sample.cpu.corePercents.count
-        if resource == .cpu && logicalCores && cores > 0 {
-            let ideal = sqrt(CGFloat(cores) * rect.width / rect.height)
-            // Prefer complete rows (e.g. 4 × 3 instead of 5 + 5 + 2 on a twelve-core Mac).
-            let columns = (1...cores).min { a, b in
-                func cost(_ n: Int) -> CGFloat {
-                    abs(CGFloat(n) - ideal) + CGFloat((n - cores % n) % n)
-                }
-                return cost(a) < cost(b)
-            } ?? 1
-            let rows = Int(ceil(Double(cores) / Double(columns)))
-            let width = rect.width / CGFloat(columns), height = rect.height / CGFloat(rows)
-            for core in 0..<cores {
-                let cell = CGRect(x: rect.minX + CGFloat(core % columns) * width,
-                                  y: rect.maxY - CGFloat(core / columns + 1) * height, width: width, height: height)
-                plot(context, timeline, cell.insetBy(dx: 3, dy: 3), core: core)
-            }
+        let cpu = timeline[timeline.count - 1].sample.cpu
+        if resource == .cpu && logicalCores && !cpu.corePercents.isEmpty {
+            drawCores(context, timeline, rect, cpu)
         } else {
-            plot(context, timeline, rect, core: nil)
+            plot(context, timeline, rect, core: nil, color: resource.color)
         }
     }
 
-    private func plot(_ context: CGContext, _ timeline: Timeline, _ frame: CGRect, core: Int?) {
+    private func drawCores(_ context: CGContext, _ timeline: Timeline, _ rect: CGRect, _ cpu: CPUSample) {
+        let tiers = cpu.coreTiers.reduce(0) { $0 + $1.cores.count } == cpu.corePercents.count ? cpu.coreTiers : []
+        let groups = tiers.isEmpty ? [Array(cpu.corePercents.indices)] : tiers.map(\.cores)
+        let area = CGSize(width: rect.width, height: max(1, rect.height - CGFloat(tiers.count) * Self.tierHeading))
+        let columns = CoreTier.columns(for: groups.map(\.count), in: area)
+        let rows = groups.map { ($0.count + columns - 1) / columns }
+        let width = area.width / CGFloat(columns), height = area.height / CGFloat(rows.reduce(0, +))
+        var top = rect.maxY
+        for (index, cores) in groups.enumerated() {
+            let tier = tiers.isEmpty ? nil : tiers[index]
+            if let tier {
+                drawHeading(tier, cpu, CGRect(x: rect.minX + 3, y: top - Self.tierHeading, width: rect.width - 6, height: Self.tierHeading))
+                top -= Self.tierHeading
+            }
+            for (position, core) in cores.enumerated() {
+                let cell = CGRect(x: rect.minX + CGFloat(position % columns) * width,
+                                  y: top - CGFloat(position / columns + 1) * height, width: width, height: height)
+                plot(context, timeline, cell.insetBy(dx: 3, dy: 3), core: core, color: tier?.color ?? resource.color)
+            }
+            top -= CGFloat(rows[index]) * height
+        }
+    }
+
+    private func drawHeading(_ tier: CoreTier, _ cpu: CPUSample, _ rect: CGRect) {
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+        let name = NSAttributedString(string: "\(tier.title) (\(tier.cores.count))", attributes: [.font: font, .foregroundColor: tier.color])
+        name.draw(at: CGPoint(x: rect.minX, y: rect.minY + 3))
+        let loads = tier.cores.compactMap { cpu.corePercents[$0].value }
+        guard loads.count == tier.cores.count else { return }
+        let load = NSAttributedString(string: Format.percent(loads.reduce(0, +) / Double(loads.count)),
+                                      attributes: [.font: font, .foregroundColor: NSColor.secondaryLabelColor])
+        load.draw(at: CGPoint(x: rect.maxX - load.size().width, y: rect.minY + 3))
+    }
+
+    private func plot(_ context: CGContext, _ timeline: Timeline, _ frame: CGRect, core: Int?, color: NSColor) {
         guard frame.width > 1, frame.height > 1 else { return }
         if grid?.size != frame.size || grid?.perCore != (core != nil) || grid?.miniature != miniature {
             grid = Grid(size: frame.size, miniature: miniature, perCore: core != nil)
@@ -202,10 +242,10 @@ final class HistoryChart: NSView {
         context.setLineJoin(.round)
         context.setLineWidth(miniature || core != nil ? 1 : 1.45)
         let plotRect = rect.insetBy(dx: 0, dy: 1.25)
-        drawSeries(context, timeline, plotRect, core: core, second: false)
+        drawSeries(context, timeline, plotRect, core: core, second: false, color: color.cgColor)
         if overlay {
             context.setLineDash(phase: 0, lengths: Self.dash)
-            drawSeries(context, timeline, plotRect, core: nil, second: true)
+            drawSeries(context, timeline, plotRect, core: nil, second: true, color: color.cgColor)
         }
         context.restoreGState()
         context.addPath(grid.border)
@@ -215,8 +255,7 @@ final class HistoryChart: NSView {
         context.restoreGState()
     }
 
-    private func drawSeries(_ context: CGContext, _ timeline: Timeline, _ rect: CGRect, core: Int?, second: Bool) {
-        let color = resource.color.cgColor
+    private func drawSeries(_ context: CGContext, _ timeline: Timeline, _ rect: CGRect, core: Int?, second: Bool, color: CGColor) {
         context.setStrokeColor(color)
         if !second { context.setFillColor(color) }
         // A fill closes each contiguous run against its own baseline. Never connect across a pause.

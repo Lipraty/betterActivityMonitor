@@ -1,4 +1,5 @@
 import AppKit
+import os
 
 enum ResourceTarget: Equatable {
     case cpu, memory, disk(UInt64?), network(String?), gpu
@@ -19,8 +20,26 @@ enum ResourceTarget: Equatable {
         if let diskID, let index = sample.disks.firstIndex(where: { $0.id == diskID }) {
             return resource.title + " \(index)"
         }
-        if let interfaceID { return "\(resource.title) (\(interfaceID))" }
+        if let interfaceID {
+            let name = interfaceName(in: sample) ?? resource.title
+            return name.contains(interfaceID) ? name : "\(name) (\(interfaceID))"
+        }
         return resource.title
+    }
+
+    @MainActor func interfaceName(in sample: SystemSample) -> String? {
+        guard let interfaceID else { return nil }
+        if let name = sample.interfaces.first(where: { $0.id == interfaceID })?.name { return name }
+        return switch interfaceID.prefix(while: { !$0.isNumber }) {
+        case "utun", "ipsec", "ppp": tr("Tunnel", "隧道")
+        case "awdl": "AirDrop"
+        case "llw": tr("Low-Latency Wi-Fi", "低延迟 Wi-Fi")
+        case "nan": tr("Wi-Fi Aware", "Wi-Fi 感知")
+        case "ap": tr("Wi-Fi Hotspot", "Wi-Fi 热点")
+        case "bridge": tr("Virtual Bridge", "虚拟网桥")
+        case "vmenet": tr("Virtual Machine", "虚拟机")
+        default: nil
+        }
     }
 
     func reading(_ sample: SystemSample) -> Metric<Double> {
@@ -52,6 +71,7 @@ private extension SystemSample {
 }
 
 final class PerformanceSplit: NSSplitView, NSSplitViewDelegate, NSTableViewDataSource, NSTableViewDelegate {
+    private static let logger = Logger(subsystem: "app.betteractivitymonitor", category: "performance")
     private let timeline: Timeline
     private let list = NSTableView()
     private let chart: PerformanceView
@@ -129,8 +149,39 @@ final class PerformanceSplit: NSSplitView, NSSplitViewDelegate, NSTableViewDataS
         addArrangedSubview(detail)
         setHoldingPriority(.defaultHigh, forSubviewAt: 0)
         delegate = self
+        chart.onMenu = { [weak self] in self?.graphMenu() }
     }
     required init?(coder: NSCoder) { nil }
+
+    func graphMenu() -> NSMenu? {
+        guard selection == .cpu else { return nil }
+        let perCore = Preferences.shared[.logicalCores] == 1
+        let kernel = Preferences.shared[.showKernel] == 1
+        let graphs = NSMenu()
+        graphs.autoenablesItems = false
+        for (title, value) in [(tr("Overall Utilization", "总体利用率"), 0), (tr("Logical Processors", "逻辑核心"), 1)] {
+            let item = CommandItem(title) { [weak self] in self?.setGraph(.logicalCores, value) }
+            item.state = perCore == (value == 1) ? .on : .off
+            graphs.addItem(item)
+        }
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let change = NSMenuItem(title: tr("Change Graph To", "将图形更改为"), action: nil, keyEquivalent: "")
+        change.submenu = graphs
+        menu.addItem(change)
+        let showKernel = CommandItem(tr("Show Kernel Time", "显示内核时间"), enabled: !perCore) { [weak self] in
+            self?.setGraph(.showKernel, kernel ? 0 : 1)
+        }
+        showKernel.state = kernel ? .on : .off
+        menu.addItem(showKernel)
+        return menu
+    }
+
+    private func setGraph(_ key: Preferences.Key, _ value: Int) {
+        Preferences.shared[key] = value
+        Self.logger.info("cpu_graph_changed key=\(key.rawValue, privacy: .public) value=\(value, privacy: .public)")
+        if let snapshot { update(snapshot) }
+    }
 
     func splitView(_ splitView: NSSplitView, shouldAdjustSizeOfSubview view: NSView) -> Bool {
         view === detail

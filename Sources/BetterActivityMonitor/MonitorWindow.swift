@@ -23,6 +23,7 @@ final class MonitorWindow: NSWindowController, NSWindowDelegate {
     private var serviceError: String?
     let searchItem = NSSearchToolbarItem(itemIdentifier: .init("Search"))
     let moreMenu = NSMenu()
+    let navigationToggle = NavigationToggle()
     var commandItems: [Selector: NSToolbarItem] = [:]
     var menuTracking = false
     var tableFrozen: Bool { (controlDown || menuTracking) && page.processList }

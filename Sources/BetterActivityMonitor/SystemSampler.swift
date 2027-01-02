@@ -17,6 +17,7 @@ struct CPUSample: Sendable {
     let percent: Metric<Double>
     let kernelPercent: Metric<Double>
     let corePercents: [Metric<Double>]
+    let coreTiers: [CoreTier]
     let model: Metric<String>
     let physicalCores: Metric<Int>
     let logicalCores: Metric<Int>
@@ -36,6 +37,8 @@ enum MemoryPressure: Sendable {
 }
 
 struct MemorySample: Sendable {
+    let type: Metric<String>
+    let manufacturer: Metric<String>
     let totalBytes: Metric<UInt64>
     let usedBytes: Metric<UInt64>
     let appBytes: Metric<UInt64>
@@ -67,9 +70,11 @@ struct DiskSample: Identifiable, Sendable {
 
 struct InterfaceSample: Identifiable, Sendable {
     let id: String
+    let name: String?
     let addresses: Metric<[String]>
     let receiveBytesPerSecond: Metric<Double>
     let sendBytesPerSecond: Metric<Double>
+    let wifi: WiFiLink?
 }
 
 struct GPUSample: Sendable {
@@ -87,11 +92,13 @@ struct GPUSample: Sendable {
 final class SystemSampler {
     private let host = mach_host_self()
     private let processorSet: processor_set_name_t
-    private let model = cpuBrand()
+    private let model = string("machdep.cpu.brand_string")
+    private let coreTiers = CoreTier.resolve(clusters: coreClusters(), levels: performanceLevels())
     private let physicalCores = number("hw.physicalcpu").map(Int.init)
     private let logicalCores = number("hw.logicalcpu").map(Int.init)
     private let virtualizationSupported = number("kern.hv_support").map { $0 != 0 }
     private let caches = cacheSizes()
+    private let memoryHardware = installedMemory()
     private let totalMemory = ProcessInfo.processInfo.physicalMemory
     private let pageSize = UInt64(getpagesize())
     private var ticks: [CPUTicks] = []
@@ -107,12 +114,12 @@ final class SystemSampler {
         mach_port_deallocate(mach_task_self_, host)
     }
 
-    func sample(elapsed: Double?) -> SystemSample {
+    func sample(elapsed: Double?, refreshWiFi: Bool = false) -> SystemSample {
         let interval = elapsed.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
         let cpu = sampleCPU(reset: interval == nil)
         let memory = sampleMemory()
         let disks = hardware.disks(elapsed: interval)
-        let interfaces = hardware.interfaces(elapsed: interval)
+        let interfaces = hardware.interfaces(elapsed: interval, refreshWiFi: refreshWiFi)
 
         return SystemSample(
             cpu: cpu, memory: memory,
@@ -143,7 +150,7 @@ final class SystemSampler {
         return CPUSample(
             percent: utilization.flatMap(\.percent),
             kernelPercent: utilization.flatMap(\.kernelPercent),
-            corePercents: corePercents, model: model, physicalCores: physicalCores, logicalCores: logicalCores,
+            corePercents: corePercents, coreTiers: coreTiers, model: model, physicalCores: physicalCores, logicalCores: logicalCores,
             l1Bytes: caches.l1, l2Bytes: caches.l2, l3Bytes: caches.l3,
             virtualizationSupported: virtualizationSupported,
             threads: threadCount(), openFiles: number("kern.num_files"),
@@ -232,6 +239,7 @@ final class SystemSampler {
             }
         }
         return MemorySample(
+            type: memoryHardware.type, manufacturer: memoryHardware.manufacturer,
             totalBytes: .available(totalMemory), usedBytes: used,
             appBytes: app, wiredBytes: wired, compressedBytes: compressed,
             cachedBytes: pages.map { (UInt64($0.external_page_count) + UInt64($0.purgeable_count)) * pageSize },
@@ -305,15 +313,22 @@ private func swapUsage() -> Metric<xsw_usage> {
     return .available(usage)
 }
 
-private func cpuBrand() -> Metric<String> {
+private func performanceLevels() -> [(name: String, count: Int)] {
+    (0..<(number("hw.nperflevels").value ?? 0)).compactMap { level in
+        guard let name = string("hw.perflevel\(level).name").value,
+              let count = number("hw.perflevel\(level).logicalcpu").value else { return nil }
+        return (name, Int(count))
+    }
+}
+
+private func string(_ name: String) -> Metric<String> {
     var size = 0
-    let name = "machdep.cpu.brand_string"
     guard sysctlbyname(name, nil, &size, nil, 0) == 0 else { return .unavailable(.failure(errno)) }
     var bytes = [UInt8](repeating: 0, count: size)
     guard sysctlbyname(name, &bytes, &size, nil, 0) == 0 else { return .unavailable(.failure(errno)) }
-    let model = String(decoding: bytes.prefix(while: { $0 != 0 }), as: UTF8.self)
+    let text = String(decoding: bytes.prefix(while: { $0 != 0 }), as: UTF8.self)
         .trimmingCharacters(in: .whitespaces)
-    return model.isEmpty ? .unavailable(.unsupported) : .available(model)
+    return text.isEmpty ? .unavailable(.unsupported) : .available(text)
 }
 
 private func number(_ name: String) -> Metric<UInt64> {
