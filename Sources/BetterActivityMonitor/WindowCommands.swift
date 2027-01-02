@@ -175,6 +175,10 @@ extension MonitorWindow: NSToolbarDelegate, NSSearchFieldDelegate {
             button.bezelStyle = .toolbar
             button.imagePosition = newTaskImagePosition
             item.view = button
+        } else if id == .navigation, let icon {
+            navigationToggle.configure(title: spec.title, image: icon, target: self, action: spec.action)
+            navigationToggle.alignsToSidebar = !split.splitViewItems[0].isCollapsed
+            item.view = navigationToggle
         } else {
             item.image = icon
         }
@@ -200,6 +204,7 @@ extension MonitorWindow: NSToolbarDelegate, NSSearchFieldDelegate {
         let collapsed = split.splitViewItems[0].isCollapsed
         guard sidebar.view.isHidden != collapsed else { return }
         sidebar.view.isHidden = collapsed
+        navigationToggle.alignsToSidebar = !collapsed
         if let toolbar = window?.toolbar { toolbar.itemIdentifiers = toolbarDefaultItemIdentifiers(toolbar) }
     }
 
