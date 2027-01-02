@@ -238,7 +238,16 @@ final class ActivityTable: NSView, NSTableViewDataSource, NSTableViewDelegate {
             }
             let metric = resource.headline(sample)
             let summary = metric.value.map { resource.isRate ? Format.rate($0) : String(format: "%.0f%%", $0) } ?? "—"
-            let hint = metric.availability.explanation ?? (resource == .cpu ? tr("CPU normalized to all cores", "CPU 按所有核心归一化") : nil)
+            let hint: String?
+            if let explanation = metric.availability.explanation {
+                hint = explanation
+            } else if resource == .cpu {
+                hint = Preferences.shared[.cpuPerCore] == 1
+                    ? tr("Process rows show per-core CPU (100% = one full core)", "进程行按单核比例显示（100% = 跑满 1 核）")
+                    : tr("CPU normalized to all cores", "CPU 按所有核心归一化")
+            } else {
+                hint = nil
+            }
             if column.headerToolTip != hint { column.headerToolTip = hint }
             header.update(summary, column: column, index: index)
         }
@@ -350,8 +359,10 @@ final class ActivityTable: NSView, NSTableViewDataSource, NSTableViewDelegate {
     private func populate(_ cell: MonitorCell, with row: TableRow) {
         let name = cell.identifier?.rawValue == Column.name.rawValue
         let disclosure = name && row.expandable
+        let cores = snapshot?.system.cpu.logicalCores.value ?? ProcessInfo.processInfo.activeProcessorCount
         cell.configure(row, page: page, expanded: disclosure && projection.expanded(row.id), indent: outline,
-                       totalMemory: snapshot?.system.memory.totalBytes ?? .unavailable(.temporarilyUnavailable), diskTotal: diskTotal)
+                       totalMemory: snapshot?.system.memory.totalBytes ?? .unavailable(.temporarilyUnavailable),
+                       diskTotal: diskTotal, logicalCores: cores)
         if disclosure {
             cell.onToggle = { [weak self, id = row.id] in self?.toggle(id) }
         } else { cell.onToggle = nil }

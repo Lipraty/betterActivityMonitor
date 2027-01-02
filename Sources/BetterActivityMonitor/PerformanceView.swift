@@ -7,10 +7,12 @@ final class PerformanceView: NSView {
     private let secondary: LabeledPlot
     private let compositionTitle = NSTextField.label(size: 11.5, color: .secondaryLabelColor)
     private let composition = CompositionBar()
-    private let highlights = (0..<7).map { _ in Fact(large: true) }
-    private let details = (0..<8).map { _ in Fact(large: false) }
+    private let highlights = (0..<8).map { _ in Fact(large: true) }
+    private let details = (0..<20).map { _ in Fact(large: false) }
     private var detailCount = 0
     private var highlightRows = 0
+    private var lastUsedPositions = 0
+    var onMenu: (() -> NSMenu?)?
     override var isFlipped: Bool { true }
 
     init(timeline: Timeline) {
@@ -24,6 +26,8 @@ final class PerformanceView: NSView {
 
     required init?(coder: NSCoder) { nil }
 
+    override func menu(for event: NSEvent) -> NSMenu? { onMenu?() }
+
     override func layout() {
         super.layout()
         let x: CGFloat = bounds.width < 570 ? 14 : 22
@@ -32,11 +36,23 @@ final class PerformanceView: NSView {
         heading.frame = CGRect(x: x, y: 11, width: nameWidth, height: 35)
         model.frame = CGRect(x: x + nameWidth + 16, y: 23, width: max(0, width - nameWidth - 16), height: 21)
 
+        let resource = primary.chart.resource
+        let gap: CGFloat = width < 560 ? 16 : (resource == .network ? 24 : 34)
+        let leftWidth: CGFloat = switch resource {
+        case .network: min(248, floor(width * 0.36))
+        case .cpu: min(290, floor(width * 0.48))
+        case .memory: min(356, floor(width * 0.53))
+        default: min(330, floor(width * 0.48))
+        }
+        let rightWidth = max(0, width - leftWidth - gap)
+        let detailColumns = (resource == .network && detailCount > 8 && rightWidth >= 400) ? 2 : 1
+        let detailRows = (detailCount + detailColumns - 1) / detailColumns
+
         // Keep the hardware rows on a common baseline. Only the plot stretches vertically.
         let compact = bounds.height < 530
         let rowStep: CGFloat = compact ? 47 : 54
         let detailStep: CGFloat = compact ? 19 : 21
-        let statsHeight = max(CGFloat(highlightRows) * rowStep - 8, CGFloat(detailCount) * detailStep)
+        let statsHeight = max(CGFloat(highlightRows) * rowStep - 8, CGFloat(detailRows) * detailStep)
         let statsY = bounds.height - statsHeight - (compact ? 12 : 18)
         var bottom = statsY - (compact ? 8 : 14)
         if !composition.isHidden {
@@ -52,14 +68,6 @@ final class PerformanceView: NSView {
         }
         primary.frame = CGRect(x: x, y: 51, width: width, height: max(1, bottom - 51))
 
-        let resource = primary.chart.resource
-        let gap: CGFloat = width < 560 ? 16 : 34
-        let leftWidth: CGFloat = switch resource {
-        case .network: min(180, floor(width * 0.33))
-        case .cpu: min(290, floor(width * 0.48))
-        case .memory: min(356, floor(width * 0.53))
-        default: min(330, floor(width * 0.48))
-        }
         let columns = resource == .cpu ? 3 : 2
         let step = floor(resource == .memory ? leftWidth * 0.65 : leftWidth / CGFloat(columns))
         for (index, fact) in highlights.enumerated() where !fact.isHidden {
@@ -69,12 +77,33 @@ final class PerformanceView: NSView {
             fact.frame = CGRect(x: x + offset, y: statsY + CGFloat(index / columns) * rowStep,
                                 width: max(0, paired ? step - 5 : leftWidth - offset), height: 46)
         }
-        let rightWidth = max(0, width - leftWidth - gap)
-        let keyWidth = details.prefix(detailCount).reduce(CGFloat.zero) { max($0, $1.titleWidth) }
-        for (index, fact) in details.prefix(detailCount).enumerated() {
-            fact.keyWidth = min(keyWidth + 15, floor(rightWidth * 0.55))
-            fact.frame = CGRect(x: x + leftWidth + gap, y: statsY + CGFloat(index) * detailStep,
-                                width: rightWidth, height: detailStep)
+        let detailX = x + leftWidth + gap
+        if detailColumns == 2 {
+            let colGap: CGFloat = 14
+            let leftCount = detailRows
+            let leftColWidth = floor((rightWidth - colGap) / 2)
+            let rightColWidth = max(0, rightWidth - leftColWidth - colGap)
+            let keyWidth0 = details.prefix(leftCount).reduce(CGFloat.zero) { max($0, $1.titleWidth) }
+            let keyWidth1 = details[leftCount..<detailCount].reduce(CGFloat.zero) { max($0, $1.titleWidth) }
+            for index in 0..<leftCount {
+                let fact = details[index]
+                fact.keyWidth = min(keyWidth0 + 12, floor(leftColWidth * 0.45))
+                fact.frame = CGRect(x: detailX, y: statsY + CGFloat(index) * detailStep,
+                                    width: leftColWidth, height: detailStep)
+            }
+            for index in leftCount..<detailCount {
+                let fact = details[index]
+                fact.keyWidth = min(keyWidth1 + 12, floor(rightColWidth * 0.45))
+                fact.frame = CGRect(x: detailX + leftColWidth + colGap, y: statsY + CGFloat(index - leftCount) * detailStep,
+                                    width: rightColWidth, height: detailStep)
+            }
+        } else {
+            let keyWidth = details.prefix(detailCount).reduce(CGFloat.zero) { max($0, $1.titleWidth) }
+            for (index, fact) in details.prefix(detailCount).enumerated() {
+                fact.keyWidth = min(keyWidth + 15, floor(rightWidth * 0.55))
+                fact.frame = CGRect(x: detailX, y: statsY + CGFloat(index) * detailStep,
+                                    width: rightWidth, height: detailStep)
+            }
         }
     }
 
@@ -82,7 +111,7 @@ final class PerformanceView: NSView {
         let sample = snapshot.system
         let resource = target.resource
         let name = target.title(in: sample)
-        let title = resource == .network ? resource.title : name
+        let title = target.interfaceName(in: sample) ?? (resource == .network ? resource.title : name)
         let changedTitle = heading.stringValue != title
         let previousDetails = detailCount
         let previousRows = highlightRows
@@ -98,9 +127,26 @@ final class PerformanceView: NSView {
             usedPositions |= 1 << position
             highlightRows = max(highlightRows, position / (resource == .cpu ? 3 : 2) + 1)
         }
-        func detail<T>(_ title: String, _ value: Metric<T>, _ format: (T) -> String) {
-            details[detailCount].show(title, value, format)
+        func detail<T>(_ title: String, _ value: Metric<T>, hint: String? = nil,
+                       badge: (String, NSColor)? = nil, _ format: (T) -> String) {
+            guard detailCount < details.count else { return }
+            details[detailCount].show(title, value, format, hint: hint, badge: badge)
             detailCount += 1
+        }
+        func thermalHint(_ metric: Metric<ThermalReading>) -> String? {
+            metric.value.map { reading in
+                if reading.sensorCount > 1 {
+                    return tr("Average of \(reading.sensorCount) sensors (\(Format.temperature(reading.minCelsius)) – \(Format.temperature(reading.maxCelsius)))",
+                              "\(reading.sensorCount) 路传感器均值（\(Format.temperature(reading.minCelsius)) – \(Format.temperature(reading.maxCelsius))）")
+                }
+                if let label = reading.sensorLabel {
+                    return tr("Sensor: ", "传感器：") + label
+                }
+                return Format.temperature(reading.celsius)
+            }
+        }
+        func temperatureKey(_ position: Int, _ metric: Metric<ThermalReading>) {
+            key(position, tr("Temperature", "温度"), metric, { Format.temperature($0.celsius) }, hint: thermalHint(metric))
         }
         func hardware(_ value: Metric<String>) {
             model.show(value.value ?? "—", hint: value.availability.explanation ?? value.value)
@@ -118,6 +164,7 @@ final class PerformanceView: NSView {
             primary.show(target, title, c.percent.map(Format.percent))
             key(0, tr("Utilization", "使用率"), c.percent, Format.percent)
             key(1, tr("Kernel time", "内核时间"), c.kernelPercent, Format.percent)
+            temperatureKey(2, c.temperature)
             key(3, tr("Processes", "进程数"), .available(snapshot.processes.count), String.init)
             key(4, tr("Threads", "线程数"), c.threads, String.init)
             key(5, tr("Open files", "打开的文件"), c.openFiles, String.init,
@@ -129,6 +176,10 @@ final class PerformanceView: NSView {
             }
             detail(tr("Physical cores", "物理核心"), c.physicalCores, String.init)
             detail(tr("Logical processors", "逻辑处理器"), c.logicalCores, String.init)
+            if !c.coreTiers.isEmpty {
+                let layout = c.coreTiers.map { "\($0.cores.count) \($0.shortTitle)" }.joined(separator: " + ")
+                detail(tr("Core layout", "核心组成"), .available(layout)) { $0 }
+            }
             detail(tr("Virtualization", "虚拟化"), c.virtualizationSupported) { $0 ? tr("Supported", "支持") : tr("Unsupported", "不支持") }
             detail(tr("L1 cache", "一级缓存"), c.l1Bytes, Format.bytes)
             detail(tr("L2 cache", "二级缓存"), c.l2Bytes, Format.bytes)
@@ -149,6 +200,7 @@ final class PerformanceView: NSView {
             key(3, tr("Cached", "已缓存"), m.cachedBytes, Format.bytes)
             key(4, tr("Wired memory", "联动内存"), m.wiredBytes, Format.bytes)
             key(5, tr("App memory", "App 内存"), m.appBytes, Format.bytes)
+            temperatureKey(6, m.temperature)
             let pressure = m.pressure.map { level in
                 switch level {
                 case .normal: tr("Normal", "正常")
@@ -156,6 +208,8 @@ final class PerformanceView: NSView {
                 case .critical: tr("Critical", "严重")
                 }
             }
+            if m.manufacturer.value != nil { detail(tr("Manufacturer", "制造商"), m.manufacturer) { $0 } }
+            if m.type.value != nil { detail(tr("Type", "类型"), m.type) { $0 } }
             detail(tr("Memory pressure", "内存压力"), pressure) { $0 }
             detail(tr("Pressure level", "压力水平"), m.pressurePercent, Format.percent)
             detail(tr("Active", "活跃内存"), m.activeBytes, Format.bytes)
@@ -175,6 +229,7 @@ final class PerformanceView: NSView {
                 secondary.show(target, title, latency, series: .response)
                 hasSecondary = secondary.chart.hasRateSamples
                 key(2, title, latency) { $0 }
+                temperatureKey(3, disk.temperature)
                 detail(tr("Medium", "介质"), disk.medium) { $0 }
                 detail(tr("Connection", "连接方式"), disk.connection) { $0 }
                 detail(tr("Reads per second", "每秒读取次数"), disk.readIOPS, Format.decimal)
@@ -184,11 +239,97 @@ final class PerformanceView: NSView {
             let adapter = sample.interfaces.first { $0.id == target.interfaceID }
             let received = adapter?.receiveBytesPerSecond ?? sample.networkReceiveBytesPerSecond
             let sent = adapter?.sendBytesPerSecond ?? sample.networkSendBytesPerSecond
-            model.show(adapter?.id ?? "")
+            let adapterSubtitle = [adapter?.hardwareModel, adapter?.id].compactMap { $0 }.joined(separator: " · ")
+            let adapterHint = [adapterSubtitle, adapter?.hardwareDetail]
+                .compactMap { value -> String? in guard let value, !value.isEmpty else { return nil }; return value }
+                .joined(separator: "\n")
+            model.show(adapterSubtitle, hint: adapterHint.isEmpty ? nil : adapterHint)
             primary.show(target, tr("Receive  ·  Dashed: send", "接收  ·  虚线：发送"), target.reading(sample).map(Resource.throughput))
             key(0, tr("Send", "发送"), sent, Resource.throughput)
+            if let adapter, adapter.totalSentBytes.value != nil {
+                key(1, tr("Total sent", "累计发送"), adapter.totalSentBytes, Format.bytes)
+            }
             key(2, tr("Receive", "接收"), received, Resource.throughput)
+            if let adapter, adapter.totalReceivedBytes.value != nil {
+                key(3, tr("Total received", "累计接收"), adapter.totalReceivedBytes, Format.bytes)
+            }
             if let adapter {
+                let isWiFi = adapter.isWiFi || adapter.wifi != nil
+                if isWiFi {
+                    temperatureKey(4, sample.wifiTemperature)
+                    if let tx = adapter.wifi?.transmitRate, tx > 0 {
+                        key(5, tr("Tx rate", "传输速率"), .available(tx)) { String(format: "%.0f Mbps", $0) }
+                    }
+                } else if let speed = adapter.linkSpeedBitsPerSecond, speed > 0 {
+                    let linkHint = InterfaceSample.linkDescription(
+                        speedBps: speed, mediaSubType: adapter.mediaSubType,
+                        mediaOptions: adapter.mediaOptions, chinese: Preferences.shared.chinese
+                    )
+                    key(4, tr("Link speed", "链路速率"), .available(speed), InterfaceSample.formatLinkSpeed, hint: linkHint)
+                }
+                if !isWiFi, let media = InterfaceSample.linkDescription(
+                    speedBps: nil, mediaSubType: adapter.mediaSubType,
+                    mediaOptions: adapter.mediaOptions, chinese: Preferences.shared.chinese
+                ) {
+                    detail(tr("Link mode", "连接模式"), .available(media)) { $0 }
+                }
+                if let wifi = adapter.wifi {
+                    if let mode = wifi.phyMode { detail(tr("PHY mode", "PHY 模式"), .available(mode)) { $0 } }
+                    if let channel = wifi.channel { detail(tr("Channel", "信道"), .available(channel)) { $0 } }
+                    if wifi.signal < 0 {
+                        let signalGrade = wifi.signalQuality
+                        let signalHint = tr(
+                            "Signal \(wifi.signal) dBm (\(signalGrade?.title ?? "") · ≥ -50 Excellent, -60 Very Good, -70 Good, -80 Fair) · Noise \(wifi.noise) dBm",
+                            "信号强度 \(wifi.signal) dBm（\(signalGrade?.title ?? "") · ≥ -50 极佳，-60 优秀，-70 良好，-80 一般）· 背景噪声 \(wifi.noise) dBm"
+                        )
+                        detail(tr("Signal / Noise", "信号 / 噪声"), .available("\(wifi.signal) / \(wifi.noise) dBm"),
+                               hint: signalHint, badge: signalGrade.map { ($0.title, $0.color) }) { $0 }
+                        if let snr = wifi.snr {
+                            let snrGrade = wifi.snrQuality
+                            let snrHint = tr(
+                                "SNR \(snr) dB (\(snrGrade?.title ?? "") · ≥ 40 Excellent, ≥ 25 Very Good, ≥ 15 Good, < 10 Poor)",
+                                "信噪比 \(snr) dB（\(snrGrade?.title ?? "") · ≥ 40 极佳，≥ 25 优秀，≥ 15 良好，< 10 差）"
+                            )
+                            detail(tr("SNR", "信噪比"), .available(snr), hint: snrHint,
+                                   badge: snrGrade.map { ($0.title, $0.color) }) { "\($0) dB" }
+                        }
+                    }
+                    if wifi.transmitPower > 0 {
+                        detail(tr("Tx power", "发射功率"), .available(wifi.transmitPower)) { "\($0) mW" }
+                    }
+                    if let security = wifi.security {
+                        let warning: (String, NSColor)? = switch security {
+                        case "Open": (tr("Unencrypted", "未加密"), .systemRed)
+                        case "WEP": (tr("Weak", "较弱"), .systemOrange)
+                        default: nil
+                        }
+                        detail(tr("Security", "安全性"), .available(security), badge: warning) { $0 }
+                    }
+                }
+                if let mtu = adapter.mtu {
+                    detail("MTU", .available(mtu), String.init)
+                }
+                if let rxErr = adapter.receiveErrors, let txErr = adapter.sendErrors, let drops = adapter.drops {
+                    let errorHint = tr("RX errors: \(rxErr) · TX errors: \(txErr) · Drops: \(drops)",
+                                       "接收错误：\(rxErr) · 发送错误：\(txErr) · 丢包：\(drops)")
+                    let issue: (String, NSColor)? = (rxErr + txErr > 0 || drops > 0)
+                        ? (tr("Issues", "有异常"), .systemOrange) : nil
+                    detail(tr("Errors / Drops", "错误 / 丢包"), .available("\(rxErr + txErr) / \(drops)"),
+                           hint: errorHint, badge: issue) { $0 }
+                }
+                if let gateway = adapter.gateway, adapter.dnsServers == [gateway] {
+                    detail(tr("Gateway / DNS", "网关 / DNS"), .available(gateway)) { $0 }
+                } else {
+                    if let gateway = adapter.gateway {
+                        detail(tr("Gateway", "网关"), .available(gateway)) { $0 }
+                    }
+                    if !adapter.dnsServers.isEmpty {
+                        detail("DNS", .available(adapter.dnsServers.joined(separator: ", "))) { $0 }
+                    }
+                }
+                if let mac = adapter.macAddress {
+                    detail(tr("MAC address", "MAC 地址"), .available(mac)) { $0 }
+                }
                 for isIPv6 in [false, true] {
                     let title = isIPv6 ? tr("IPv6 address", "IPv6 地址") : tr("IPv4 address", "IPv4 地址")
                     let matches = adapter.addresses.value?.filter { $0.contains(":") == isIPv6 } ?? []
@@ -218,14 +359,23 @@ final class PerformanceView: NSView {
                 hasSecondary = true
             }
             key(0, tr("Utilization", "使用率"), gpu.percent, Format.percent)
+            temperatureKey(1, gpu.temperature)
             key(2, memory, gpu.usedBytes, Format.bytes)
+            if gpu.isUnified, gpu.allocatedBytes.value != nil {
+                key(3, tr("Allocated memory", "已分配统一内存"), gpu.allocatedBytes, Format.bytes,
+                    hint: tr("Unified memory reserved by the GPU driver, including active and cached allocations.",
+                             "GPU 驱动已预留分配的统一内存总量（含活跃与缓存分配）。"))
+            }
+            if gpu.coreCount.value != nil { detail(tr("GPU cores", "GPU 核心"), gpu.coreCount, String.init) }
             detail(tr("Renderer", "渲染器"), gpu.rendererPercent, Format.percent)
             detail(tr("Tiler", "分块器"), gpu.tilerPercent, Format.percent)
             if !gpu.isUnified { detail(tr("Video memory", "显存"), gpu.totalBytes, Format.bytes) }
         }
-        if changedTitle || previousDetails != detailCount || previousRows != highlightRows || secondary.isHidden == hasSecondary {
+        if changedTitle || previousDetails != detailCount || previousRows != highlightRows
+            || lastUsedPositions != usedPositions || secondary.isHidden == hasSecondary {
             needsLayout = true
         }
+        lastUsedPositions = usedPositions
         secondary.isHidden = !hasSecondary
         for (position, fact) in highlights.enumerated() where usedPositions & (1 << position) == 0 { fact.isHidden = true }
         for fact in details.dropFirst(detailCount) { fact.isHidden = true }
@@ -316,15 +466,70 @@ private final class Fact: NSView {
     }
 
     private var naturalWidth: CGFloat = 0
-    func show<T>(_ name: String, _ metric: Metric<T>, _ format: (T) -> String, hint: String? = nil) {
+    private var lastBadgeText: String?
+    private var lastBadgeColor: NSColor?
+    private var lastBaseText: String?
+
+    func show<T>(_ name: String, _ metric: Metric<T>, _ format: (T) -> String,
+                 hint: String? = nil, badge: (String, NSColor)? = nil) {
         isHidden = false
         title.show(name, hint: hint ?? name)
         let text = metric.value.map(format) ?? "—"
-        if large, value.stringValue != text {
-            naturalWidth = ceil((text as NSString).size(withAttributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 21, weight: .regular)]).width) + 5
-            needsLayout = true
+        let tooltip = metric.availability.explanation ?? hint ?? text
+        if large {
+            if value.stringValue != text {
+                naturalWidth = ceil((text as NSString).size(withAttributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 21, weight: .regular)]).width) + 5
+                needsLayout = true
+            }
+            lastBadgeText = nil
+            lastBadgeColor = nil
+            lastBaseText = text
+            value.show(text, hint: tooltip)
+            return
         }
-        value.show(text, hint: metric.availability.explanation ?? hint ?? text)
+        if let badge, metric.value != nil {
+            if lastBaseText != text || lastBadgeText != badge.0 || lastBadgeColor != badge.1 {
+                let font = value.font ?? .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+                let attributed = NSMutableAttributedString(string: text, attributes: [.font: font, .foregroundColor: NSColor.labelColor])
+                attributed.append(NSAttributedString(string: " · " + badge.0, attributes: [.font: font, .foregroundColor: badge.1]))
+                value.attributedStringValue = attributed
+                lastBaseText = text
+                lastBadgeText = badge.0
+                lastBadgeColor = badge.1
+            }
+            if value.toolTip != tooltip { value.toolTip = tooltip }
+        } else {
+            if lastBadgeText != nil {
+                lastBadgeText = nil
+                lastBadgeColor = nil
+                lastBaseText = nil
+                value.textColor = .labelColor
+                value.stringValue = ""
+            }
+            lastBaseText = text
+            value.show(text, hint: tooltip)
+        }
+    }
+}
+
+private extension WiFiLink.Quality {
+    @MainActor var title: String {
+        switch self {
+        case .excellent: tr("Excellent", "极佳")
+        case .veryGood: tr("Very Good", "优秀")
+        case .good: tr("Good", "良好")
+        case .fair: tr("Fair", "一般")
+        case .poor: tr("Poor", "差")
+        }
+    }
+
+    var color: NSColor {
+        switch self {
+        case .excellent, .veryGood: .systemGreen
+        case .good: .systemTeal
+        case .fair: .systemOrange
+        case .poor: .systemRed
+        }
     }
 }
 

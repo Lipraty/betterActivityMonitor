@@ -245,6 +245,41 @@ struct HistoryStoreTests {
             #expect(row.writeBytes.value == 0)
         }
     }
+
+    @Test("Database enables WAL mode and Monitor retries initialization after transient failure")
+    func walModeAndMonitorRetry() async throws {
+        try withTemporaryDatabase { url in
+            _ = try HistoryStore(url: url)
+            var raw: OpaquePointer?
+            try #require(sqlite3_open_v2(url.path, &raw, SQLITE_OPEN_READONLY, nil) == SQLITE_OK)
+            defer { if let raw { _ = sqlite3_close_v2(raw) } }
+            var stmt: OpaquePointer?
+            try #require(sqlite3_prepare_v2(raw, "PRAGMA journal_mode", -1, &stmt, nil) == SQLITE_OK)
+            defer { if let stmt { _ = sqlite3_finalize(stmt) } }
+            try #require(sqlite3_step(stmt) == SQLITE_ROW)
+            let mode = String(cString: sqlite3_column_text(stmt, 0)).lowercased()
+            #expect(mode == "wal")
+        }
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("BetterActivityMonitor-RetryTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        // Place a regular file where the database parent directory would be created to force an initial open error.
+        let blocker = root.appendingPathComponent("blocked")
+        try Data("x".utf8).write(to: blocker)
+        let dbURL = blocker.appendingPathComponent("history.db")
+        let monitor = Monitor(historyURL: dbURL, historyRetrySeconds: 0)
+
+        let first = try await monitor.sample(page: .processes, interval: 1, reset: true)
+        #expect(first.historyError != nil)
+        #expect(first.since == nil)
+
+        try FileManager.default.removeItem(at: blocker)
+        let second = try await monitor.sample(page: .processes, interval: 1, reset: false)
+        #expect(second.historyError == nil)
+        #expect(second.since != nil)
+    }
 }
 
 private func sample(key: String, cpu: Double) -> UsageDelta {

@@ -365,6 +365,8 @@ private final class HistoryDatabase {
             throw HistoryStoreError(code: result, message: message)
         }
         handle = connection
+        _ = sqlite3_busy_timeout(connection, 2_000)
+        _ = sqlite3_exec(connection, "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;", nil, nil, nil)
     }
 
     deinit { _ = sqlite3_close_v2(handle) }

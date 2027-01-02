@@ -92,6 +92,8 @@ private final class SidebarBackdrop: NSView {
 /// Navigation highlights must not recolor the sidebar symbols or conceal a
 /// sparkline in the same color as the system accent. Reserve the accent for focus.
 final class NavigationRow: NSTableRowView {
+    static let selectionInset: CGFloat = 10
+
     static func reuse(in table: NSTableView) -> NavigationRow {
         let id = NSUserInterfaceItemIdentifier("NavigationRow")
         if let view = table.makeView(withIdentifier: id, owner: nil) as? NavigationRow { return view }
@@ -103,7 +105,7 @@ final class NavigationRow: NSTableRowView {
     override var interiorBackgroundStyle: NSView.BackgroundStyle { .normal }
 
     override func drawSelection(in dirtyRect: NSRect) {
-        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 10, dy: 1), xRadius: 9, yRadius: 9)
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: Self.selectionInset, dy: 1), xRadius: 9, yRadius: 9)
         NSColor.quaternaryLabelColor.setFill()
         path.fill()
         if isEmphasized, NSApp.isFullKeyboardAccessEnabled,
@@ -111,6 +113,42 @@ final class NavigationRow: NSTableRowView {
             NSColor.keyboardFocusIndicatorColor.setStroke()
             path.stroke()
         }
+    }
+}
+
+final class NavigationToggle: NSView {
+    private static let sidebarInset: CGFloat = 12
+    private let button = NSButton()
+    private lazy var trailing = trailingAnchor.constraint(equalTo: button.trailingAnchor)
+
+    var alignsToSidebar = false {
+        didSet { trailing.constant = alignsToSidebar ? Self.sidebarInset : 0 }
+    }
+
+    init() {
+        super.init(frame: .zero)
+        button.isBordered = false
+        button.imagePosition = .imageOnly
+        button.symbolConfiguration = .init(pointSize: 15, weight: .medium, scale: .large)
+        button.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(button)
+        NSLayoutConstraint.activate([
+            button.leadingAnchor.constraint(equalTo: leadingAnchor),
+            button.topAnchor.constraint(equalTo: topAnchor),
+            button.bottomAnchor.constraint(equalTo: bottomAnchor),
+            button.widthAnchor.constraint(equalToConstant: 29),
+            button.heightAnchor.constraint(equalToConstant: 28),
+            trailing,
+        ])
+    }
+    required init?(coder: NSCoder) { nil }
+
+    func configure(title: String, image: NSImage, target: AnyObject, action: Selector) {
+        button.image = image
+        button.toolTip = title
+        button.setAccessibilityLabel(title)
+        button.target = target
+        button.action = action
     }
 }
 

@@ -175,6 +175,10 @@ extension MonitorWindow: NSToolbarDelegate, NSSearchFieldDelegate {
             button.bezelStyle = .toolbar
             button.imagePosition = newTaskImagePosition
             item.view = button
+        } else if id == .navigation, let icon {
+            navigationToggle.configure(title: spec.title, image: icon, target: self, action: spec.action)
+            navigationToggle.alignsToSidebar = !split.splitViewItems[0].isCollapsed
+            item.view = navigationToggle
         } else {
             item.image = icon
         }
@@ -200,6 +204,7 @@ extension MonitorWindow: NSToolbarDelegate, NSSearchFieldDelegate {
         let collapsed = split.splitViewItems[0].isCollapsed
         guard sidebar.view.isHidden != collapsed else { return }
         sidebar.view.isHidden = collapsed
+        navigationToggle.alignsToSidebar = !collapsed
         if let toolbar = window?.toolbar { toolbar.itemIdentifiers = toolbarDefaultItemIdentifiers(toolbar) }
     }
 
@@ -210,10 +215,26 @@ extension MonitorWindow: NSToolbarDelegate, NSSearchFieldDelegate {
 
     func controlTextDidChange(_ notification: Notification) {
         guard let field = notification.object as? NSSearchField, field === searchItem.searchField else { return }
-        switch page {
-        case .performance: pane.performance.search = field.stringValue
-        case .settings: pane.settings?.search = field.stringValue
-        default: pane.table.search = field.stringValue
+        searchDebounce?.cancel()
+        searchDebounce = nil
+        let query = field.stringValue
+        let apply = { [weak self] in
+            guard let self else { return }
+            switch page {
+            case .performance: pane.performance.search = query
+            case .settings: pane.settings?.search = query
+            default: pane.table.search = query
+            }
+        }
+        if query.isEmpty || !page.processList {
+            apply()
+            return
+        }
+        searchDebounce = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(60))
+            guard !Task.isCancelled else { return }
+            self?.searchDebounce = nil
+            apply()
         }
     }
 
@@ -291,8 +312,13 @@ extension MonitorWindow: NSToolbarDelegate, NSSearchFieldDelegate {
             options.addItem(CommandItem(tr("Expand All", "全部展开")) { [weak self] in self?.pane.table.expandAll(true) })
             options.addItem(CommandItem(tr("Collapse All", "全部折叠")) { [weak self] in self?.pane.table.expandAll(false) })
             options.addItem(.separator())
+            toggle(.cpuPerCore, tr("CPU as Per-Core %", "按单核百分比显示 CPU"))
             toggle(.memoryPercent, tr("Memory as Percentage", "以百分比显示内存"))
             toggle(.diskPercent, tr("Share of Measured Process I/O", "占已测进程磁盘读写量的百分比"))
+            toggle(.networkColumn, tr("Show Network", "显示网络"), reconfigure: true)
+        }
+        if page == .details {
+            toggle(.cpuPerCore, tr("CPU as Per-Core %", "按单核百分比显示 CPU"))
         }
         if page == .processes {
             toggle(.powerColumn, tr("Show Power", "显示功耗"), reconfigure: true)

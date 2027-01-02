@@ -102,3 +102,53 @@ import Testing
     #expect(next.delta(\.written, since: old).value == 0)
     #expect(next.delta(\.written, since: nil).availability == .temporarilyUnavailable)
 }
+
+@Test func processStartNanosecondsGuardsNegativesAndOverflow() {
+    #expect(processStartNanoseconds(sec: 1_700_000_000, usec: 123_456) == 1_700_000_000_123_456_000)
+    #expect(processStartNanoseconds(sec: -1, usec: 0) == 0)
+    #expect(processStartNanoseconds(sec: 10, usec: -5) == 0)
+    #expect(processStartNanoseconds(sec: Int64.max, usec: 0) == 0)
+}
+
+@Test @MainActor func groupTotalsIgnoreWarmupChildButPreservePermissionDenied() {
+    let account = Account(50_002)
+    func sample(_ pid: pid_t, cpu: Metric<Double>, mem: Metric<UInt64>) -> ProcessSample {
+        let id = ProcessID(pid: pid, startNS: 1, image: nil)
+        let meta = ProcessMetadata(id: id, account: account, command: "worker",
+                                   path: .available("/Applications/App.app/Contents/MacOS/worker"), translated: false)
+        let usage = ResourceUsage(cpu: cpu, memory: mem, readRate: .available(0), writeRate: .available(0), power: .available(0))
+        return ProcessSample(metadata: meta, parent: 1, status: SRUN, nice: 0, usage: usage,
+                             cpuTime: .available(1), resident: mem, threads: .available(1), files: .available(1))
+    }
+
+    let warming = ProcessGroup(id: .family(.apps, "app"), name: "App", children: [
+        sample(1, cpu: .available(12.5), mem: .available(100)),
+        sample(2, cpu: .unavailable(.temporarilyUnavailable), mem: .available(50)),
+    ])
+    #expect(warming.usage.cpu.value == 12.5)
+    #expect(warming.usage.memory.value == 150)
+
+    let allWarming = ProcessGroup(id: .family(.apps, "app"), name: "App", children: [
+        sample(1, cpu: .unavailable(.temporarilyUnavailable), mem: .available(100)),
+    ])
+    #expect(allWarming.usage.cpu.availability == .temporarilyUnavailable)
+
+    let protected = ProcessGroup(id: .family(.apps, "app"), name: "App", children: [
+        sample(1, cpu: .available(12.5), mem: .available(100)),
+        sample(2, cpu: .unavailable(.permissionDenied), mem: .unavailable(.permissionDenied)),
+    ])
+    #expect(protected.usage.cpu.availability == .permissionDenied)
+    #expect(protected.usage.memory.availability == .permissionDenied)
+}
+
+@Test @MainActor func formattingSupportsTiBAndPerCoreCPUScale() {
+    #expect(Format.size(-10) == "0 B")
+    #expect(Format.size(1_099_511_627_776 * 1.5) == "1.5 TiB")
+    let prefs = Preferences.shared
+    let saved = prefs[.cpuPerCore]
+    defer { prefs[.cpuPerCore] = saved }
+    prefs[.cpuPerCore] = 0
+    #expect(Format.processCPU(10.0, cores: 30) == "10.0%")
+    prefs[.cpuPerCore] = 1
+    #expect(Format.processCPU(10.0, cores: 30) == "300.0%")
+}
