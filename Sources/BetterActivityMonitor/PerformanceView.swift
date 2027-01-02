@@ -11,6 +11,7 @@ final class PerformanceView: NSView {
     private let details = (0..<8).map { _ in Fact(large: false) }
     private var detailCount = 0
     private var highlightRows = 0
+    var onMenu: (() -> NSMenu?)?
     override var isFlipped: Bool { true }
 
     init(timeline: Timeline) {
@@ -23,6 +24,8 @@ final class PerformanceView: NSView {
     }
 
     required init?(coder: NSCoder) { nil }
+
+    override func menu(for event: NSEvent) -> NSMenu? { onMenu?() }
 
     override func layout() {
         super.layout()

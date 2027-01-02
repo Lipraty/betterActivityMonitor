@@ -1,4 +1,5 @@
 import AppKit
+import os
 
 enum ResourceTarget: Equatable {
     case cpu, memory, disk(UInt64?), network(String?), gpu
@@ -52,6 +53,7 @@ private extension SystemSample {
 }
 
 final class PerformanceSplit: NSSplitView, NSSplitViewDelegate, NSTableViewDataSource, NSTableViewDelegate {
+    private static let logger = Logger(subsystem: "app.betteractivitymonitor", category: "performance")
     private let timeline: Timeline
     private let list = NSTableView()
     private let chart: PerformanceView
@@ -129,8 +131,39 @@ final class PerformanceSplit: NSSplitView, NSSplitViewDelegate, NSTableViewDataS
         addArrangedSubview(detail)
         setHoldingPriority(.defaultHigh, forSubviewAt: 0)
         delegate = self
+        chart.onMenu = { [weak self] in self?.graphMenu() }
     }
     required init?(coder: NSCoder) { nil }
+
+    func graphMenu() -> NSMenu? {
+        guard selection == .cpu else { return nil }
+        let perCore = Preferences.shared[.logicalCores] == 1
+        let kernel = Preferences.shared[.showKernel] == 1
+        let graphs = NSMenu()
+        graphs.autoenablesItems = false
+        for (title, value) in [(tr("Overall Utilization", "总体利用率"), 0), (tr("Logical Processors", "逻辑核心"), 1)] {
+            let item = CommandItem(title) { [weak self] in self?.setGraph(.logicalCores, value) }
+            item.state = perCore == (value == 1) ? .on : .off
+            graphs.addItem(item)
+        }
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let change = NSMenuItem(title: tr("Change Graph To", "将图形更改为"), action: nil, keyEquivalent: "")
+        change.submenu = graphs
+        menu.addItem(change)
+        let showKernel = CommandItem(tr("Show Kernel Time", "显示内核时间"), enabled: !perCore) { [weak self] in
+            self?.setGraph(.showKernel, kernel ? 0 : 1)
+        }
+        showKernel.state = kernel ? .on : .off
+        menu.addItem(showKernel)
+        return menu
+    }
+
+    private func setGraph(_ key: Preferences.Key, _ value: Int) {
+        Preferences.shared[key] = value
+        Self.logger.info("cpu_graph_changed key=\(key.rawValue, privacy: .public) value=\(value, privacy: .public)")
+        if let snapshot { update(snapshot) }
+    }
 
     func splitView(_ splitView: NSSplitView, shouldAdjustSizeOfSubview view: NSView) -> Bool {
         view === detail

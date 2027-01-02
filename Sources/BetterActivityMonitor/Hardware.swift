@@ -138,6 +138,23 @@ final class HardwareSampler {
     }
 }
 
+func coreClusters() -> [Int: String] {
+    let cpus = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/cpus")
+    guard cpus != 0 else { return [:] }
+    defer { IOObjectRelease(cpus) }
+    var iterator: io_iterator_t = 0
+    guard IORegistryEntryGetChildIterator(cpus, "IODeviceTree", &iterator) == KERN_SUCCESS else { return [:] }
+    defer { IOObjectRelease(iterator) }
+    var clusters: [Int: String] = [:]
+    while case let cpu = IOIteratorNext(iterator), cpu != 0 {
+        defer { IOObjectRelease(cpu) }
+        guard let id = (property(cpu, "logical-cpu-id") as? NSNumber)?.intValue,
+              let type = text(property(cpu, "cluster-type")).value else { continue }
+        clusters[id] = type
+    }
+    return clusters
+}
+
 private func property(_ entry: io_registry_entry_t, _ key: String) -> AnyObject? {
     IORegistryEntryCreateCFProperty(entry, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
 }
