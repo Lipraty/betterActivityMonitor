@@ -356,9 +356,16 @@ enum NVMeSMARTThermal {
         var score: Int32 = 0
         let kr = IOCreatePlugInInterfaceForService(parent, userClientTypeID, plugInInterfaceID, &plugIn, &score)
         guard kr == KERN_SUCCESS, let plugIn, let table = plugIn.pointee else {
-            return .unavailable(kr == kIOReturnNotPrivileged ? .permissionDenied : .unsupported)
+            let reason: MetricAvailability = switch kr {
+            case kIOReturnNotPrivileged: .permissionDenied
+            case kIOReturnNoResources, kIOReturnBusy: .temporarilyUnavailable
+            default: .unsupported
+            }
+            return .unavailable(reason)
         }
-        defer { _ = table.pointee.Release(plugIn) }
+        // IODestroyPlugInInterface invokes Stop() before Release() so the exclusive NVMe SMART
+        // user client is closed cleanly after each sample and subsequent refreshes succeed.
+        defer { _ = IODestroyPlugInInterface(plugIn) }
 
         var smartPtr: LPVOID?
         let hr = withUnsafeMutablePointer(to: &smartPtr) { out in

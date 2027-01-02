@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import IOKit
 import Testing
 @testable import BetterActivityMonitor
 
@@ -113,6 +114,29 @@ struct ThermalTests {
         for disk in live.disks where disk.connection.value == "Apple Fabric" || disk.connection.value == "PCI-Express" {
             #expect(disk.temperature.value.map { (10.0...120.0).contains($0.celsius) } == true)
         }
+        #endif
+    }
+
+    @Test("Repeated NVMe SMART reads tear down the plugin cleanly without locking out subsequent refreshes")
+    func repeatedNVMeSMARTReadsSucceed() {
+        var iter: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOBlockStorageDriver"), &iter) == KERN_SUCCESS else {
+            return
+        }
+        defer { IOObjectRelease(iter) }
+        var checkedDisks = 0
+        while case let driver = IOIteratorNext(iter), driver != 0 {
+            defer { IOObjectRelease(driver) }
+            let first = NVMeSMARTThermal.readTemperature(forBlockDriver: driver)
+            guard first.value != nil else { continue }
+            checkedDisks += 1
+            let second = NVMeSMARTThermal.readTemperature(forBlockDriver: driver)
+            let third = NVMeSMARTThermal.readTemperature(forBlockDriver: driver)
+            #expect(second.value.map { (1.0...125.0).contains($0.celsius) } == true)
+            #expect(third.value.map { (1.0...125.0).contains($0.celsius) } == true)
+        }
+        #if arch(arm64)
+        #expect(checkedDisks > 0)
         #endif
     }
 
