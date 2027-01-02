@@ -73,11 +73,13 @@ struct LaunchdStartupSnapshot: Sendable {
 struct LaunchdServiceSnapshot: Sendable {
     let jobs: [LaunchdJob]
     let errors: [LaunchdError]
+    let restrictedCount: Int
 }
 
 enum LaunchdError: LocalizedError, Sendable {
     case protectedTarget, changedConfiguration, serviceNotRunning
     case invalidConfiguration(URL, String)
+    case restrictedDaemon(URL)
     case unrecognizedOutput(String, String)
     case commandFailed(String, String, Int32, String)
     case commandIO(String, String, String)
@@ -89,6 +91,7 @@ enum LaunchdError: LocalizedError, Sendable {
         case .changedConfiguration: "The launchd configuration changed or is ambiguous. Refresh before trying again."
         case .serviceNotRunning: "The service is no longer running."
         case .invalidConfiguration(let url, let reason): "Could not read \(url.path): \(reason)"
+        case .restrictedDaemon(let url): "Permission denied reading \(url.path)."
         case .unrecognizedOutput(let command, let target): "Unrecognized output from launchctl \(command) \(target)."
         case .commandFailed(let command, let target, let status, let message):
             "launchctl \(command) \(target) failed (\(status)).\(message.isEmpty ? "" : " \(message)")"
@@ -99,7 +102,7 @@ enum LaunchdError: LocalizedError, Sendable {
 
     fileprivate var availability: MetricAvailability {
         switch self {
-        case .protectedTarget: .permissionDenied
+        case .protectedTarget, .restrictedDaemon: .permissionDenied
         case .timedOut, .serviceNotRunning, .changedConfiguration: .temporarilyUnavailable
         case .commandFailed(_, _, let status, let message):
             if status == EPERM || status == EACCES { .permissionDenied }
@@ -120,6 +123,7 @@ struct LaunchdBackend: Sendable {
     func startupApps() -> LaunchdStartupSnapshot {
         var errors: [LaunchdError] = []
         let definitions = readConfigurations([.userAgent, .globalAgent], errors: &errors)
+        if Task.isCancelled { return LaunchdStartupSnapshot(apps: [], errors: []) }
         let counts = Dictionary(grouping: definitions, by: \.label).mapValues(\.count)
         let overrides = Result { () throws(LaunchdError) in
             try LaunchdParser.enabledOverrides(LaunchdCommand.run(["print-disabled", gui.specifier]), domain: gui)
@@ -145,6 +149,7 @@ struct LaunchdBackend: Sendable {
         let definitions = readConfigurations([.userAgent, .globalAgent, .appleAgent, .globalDaemon, .appleDaemon], errors: &errors)
         var jobs: [LaunchdJob] = []
         for domain in [gui, .system] {
+            if Task.isCancelled { break }
             var byLabel = Dictionary(grouping: definitions.filter {
                 $0.source.isDaemon == (domain == .system) && ($0.source.isDaemon || $0.supportsAqua != false)
             }, by: \.label)
@@ -166,7 +171,9 @@ struct LaunchdBackend: Sendable {
             }
         }
         jobs.sort { $0.domain == $1.domain ? $0.label < $1.label : $0.domain != .system }
-        return LaunchdServiceSnapshot(jobs: jobs, errors: errors)
+        let total = errors.count
+        errors.removeAll { if case .restrictedDaemon = $0 { true } else { false } }
+        return LaunchdServiceSnapshot(jobs: jobs, errors: errors, restrictedCount: total - errors.count)
     }
 
     func setEnabled(_ enabled: Bool, for app: LaunchdStartupApp) throws(LaunchdError) {
@@ -254,6 +261,8 @@ struct LaunchdBackend: Sendable {
                     at: directory, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]
                 )
                 for url in entries where url.pathExtension == "plist" {
+                    // Never return partial definitions to the duplicate-label check in setEnabled.
+                    if Task.isCancelled { return [] }
                     do {
                         if let definition = try LaunchdConfiguration.read(url: url, source: source) {
                             definitions.append(definition)
@@ -339,6 +348,8 @@ struct LaunchdConfiguration: Sendable {
             data = try Data(contentsOf: file)
         } catch let error as LaunchdError {
             throw error
+        } catch let error as CocoaError where source.isDaemon && error.code == .fileReadNoPermission {
+            throw .restrictedDaemon(url)
         } catch {
             throw .invalidConfiguration(url, error.localizedDescription)
         }
@@ -350,6 +361,8 @@ struct LaunchdConfiguration: Sendable {
         do { propertyList = try PropertyListSerialization.propertyList(from: data, format: nil) }
         catch { throw .invalidConfiguration(url, error.localizedDescription) }
         guard let dictionary = propertyList as? [String: Any] else { throw .invalidConfiguration(url, "Not a plist dictionary.") }
+        // Some installers leave an empty dictionary in place of a removed job.
+        guard !dictionary.isEmpty else { return nil }
         // Unlabelled OS templates (e.g. Version4 dictionaries) aren't service definitions.
         if source.isApple, dictionary["Label"] == nil { return nil }
         guard let label = dictionary["Label"] as? String, !label.isEmpty, !label.contains(where: \.isNewline)

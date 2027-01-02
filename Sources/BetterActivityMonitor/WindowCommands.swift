@@ -249,7 +249,12 @@ extension MonitorWindow: NSToolbarDelegate, NSSearchFieldDelegate {
             if !table.search.isEmpty {
                 pane.matchCount.show("\(table.matchedCount) / \(table.totalCount)")
             } else if page == .services {
-                pane.matchCount.show("\(table.totalCount) · launchd", hint: tr("System and Apple jobs are read-only.", "系统和 Apple 作业为只读。"))
+                var hint = tr("System and Apple jobs are read-only.", "系统和 Apple 作业为只读。")
+                if restrictedDaemons > 0 {
+                    hint += tr(" macOS restricted access to \(restrictedDaemons) daemon configurations.",
+                               " macOS 限制了对 \(restrictedDaemons) 个守护进程配置的访问。")
+                }
+                pane.matchCount.show("\(table.totalCount) · launchd", hint: hint)
             } else if page == .processes || page == .details {
                 pane.matchCount.show(String(table.totalCount), hint: tr("Total processes", "进程总数"))
             } else { pane.matchCount.show("") }
