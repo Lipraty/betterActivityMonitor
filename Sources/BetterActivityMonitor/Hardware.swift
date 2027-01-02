@@ -156,7 +156,7 @@ final class HardwareSampler {
                 id: name, name: configuration.name(name), addresses: configuration.addresses(name),
                 receiveBytesPerSecond: received.rate(elapsed), sendBytesPerSecond: sent.rate(elapsed),
                 wifi: links[name], isPhysical: configuration.isPhysical(name), isWiFi: configuration.isWiFi(name),
-                hardwareModel: details.hardwareModel, macAddress: details.macAddress,
+                hardwareModel: details.hardwareModel, hardwareDetail: details.hardwareDetail, macAddress: details.macAddress,
                 mtu: current.ifi_mtu > 0 ? current.ifi_mtu : nil,
                 linkSpeedBitsPerSecond: details.linkSpeedBitsPerSecond,
                 mediaSubType: details.mediaSubType, mediaOptions: details.mediaOptions,
@@ -321,6 +321,7 @@ struct DiskState {
 private final class NetworkConfiguration {
     struct InterfaceDetails {
         var hardwareModel: String?
+        var hardwareDetail: String?
         var macAddress: String?
         var linkSpeedBitsPerSecond: UInt64?
         var mediaSubType: String?
@@ -362,6 +363,7 @@ private final class NetworkConfiguration {
         for (id, hw) in controllerHardware() {
             var entry = details[id] ?? InterfaceDetails()
             entry.hardwareModel = hw.model
+            entry.hardwareDetail = hw.detail
             entry.linkSpeedBitsPerSecond = hw.linkSpeed
             details[id] = entry
         }
@@ -482,29 +484,57 @@ private final class NetworkConfiguration {
         return (byInterface, byID, physical, wifi, details)
     }
 
-    private func controllerHardware() -> [String: (model: String?, linkSpeed: UInt64?)] {
+    private func controllerHardware() -> [String: (model: String?, detail: String?, linkSpeed: UInt64?)] {
         var iterator: io_iterator_t = 0
         guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IONetworkInterface"), &iterator) == KERN_SUCCESS else {
             return [:]
         }
         defer { IOObjectRelease(iterator) }
-        var result: [String: (model: String?, linkSpeed: UInt64?)] = [:]
+        func pciUInt16(_ entry: io_registry_entry_t, _ key: String) -> UInt16? {
+            guard let data = property(entry, key) as? Data, data.count >= 2 else { return nil }
+            return UInt16(data[0]) | (UInt16(data[1]) << 8)
+        }
+        var result: [String: (model: String?, detail: String?, linkSpeed: UInt64?)] = [:]
         while case let service = IOIteratorNext(iterator), service != 0 {
             defer { IOObjectRelease(service) }
             guard let bsd = text(property(service, "BSD Name")).value else { continue }
-            var parent: io_registry_entry_t = 0
-            guard IORegistryEntryGetParentEntry(service, kIOServicePlane, &parent) == KERN_SUCCESS else { continue }
-            defer { IOObjectRelease(parent) }
-            let vendor = text(property(parent, "IOVendor")).value
-            let model = text(property(parent, "IOModel")).value
-            let combined: String? = switch (vendor, model) {
-            case (let v?, let m?): m.localizedCaseInsensitiveContains(v) ? m : "\(v) \(m)"
-            case (nil, let m?): m
-            case (let v?, nil): v
-            case (nil, nil): nil
+            var vendor: String?
+            var model: String?
+            var linkSpeed: UInt64?
+            var wifiHW: String?
+            var pciVendor: UInt16?
+            var pciDevice: UInt16?
+            var pciName: String?
+
+            var current = service
+            IOObjectRetain(current)
+            defer { if current != 0 { IOObjectRelease(current) } }
+            for depth in 0..<8 {
+                if depth > 0 {
+                    if vendor == nil { vendor = text(property(current, "IOVendor")).value }
+                    if model == nil { model = text(property(current, "IOModel")).value }
+                    if linkSpeed == nil, let speed = (property(current, "IOLinkSpeed") as? NSNumber)?.uint64Value, speed > 0 {
+                        linkSpeed = speed
+                    }
+                    if wifiHW == nil { wifiHW = text(property(current, "IO80211HardwareVersion")).value }
+                    if pciVendor == nil, IOObjectConformsTo(current, "IOPCIDevice") != 0 {
+                        pciVendor = pciUInt16(current, "vendor-id")
+                        pciDevice = pciUInt16(current, "device-id")
+                        pciName = text(property(current, "IOName")).value
+                    }
+                    if vendor != nil && model != nil && linkSpeed != nil { break }
+                }
+                var parent: io_registry_entry_t = 0
+                let kr = IORegistryEntryGetParentEntry(current, kIOServicePlane, &parent)
+                IOObjectRelease(current)
+                current = kr == KERN_SUCCESS ? parent : 0
+                if current == 0 { break }
             }
-            let speed = (property(parent, "IOLinkSpeed") as? NSNumber)?.uint64Value
-            result[bsd] = (combined, speed.flatMap { $0 > 0 ? $0 : nil })
+            let identity = InterfaceSample.resolveHardwareIdentity(
+                vendor: vendor, model: model, wifiHardwareVersion: wifiHW,
+                pciVendorID: pciVendor, pciDeviceID: pciDevice, pciName: pciName
+            )
+            result[bsd] = (identity.model, identity.detail, linkSpeed)
         }
         return result
     }

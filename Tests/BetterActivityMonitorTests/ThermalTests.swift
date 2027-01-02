@@ -271,5 +271,25 @@ struct ThermalTests {
         #expect(WiFiLink.Quality.forSNR(20) == .good)
         #expect(WiFiLink.Quality.forSNR(12) == .fair)
         #expect(WiFiLink.Quality.forSNR(8) == .poor)
+
+        let appleN1 = InterfaceSample.resolveHardwareIdentity(
+            vendor: nil, model: nil,
+            wifiHardwareVersion: "chip id: 0x11 api 1.2 firmware [Rev 93.1.7 PrxB1 dF=0] phy [30.1.151.0], core80211 [345.1.8 N1_b ]",
+            pciVendorID: 0x106B, pciDeviceID: 0x1902, pciName: "pci106b,1902"
+        )
+        #expect(appleN1.model == "Apple N1")
+        #expect(appleN1.detail?.contains("pci106b,1902") == true)
+
+        let broadcom = InterfaceSample.resolveHardwareIdentity(
+            vendor: nil, model: nil, wifiHardwareVersion: "Broadcom BCM4387 1.0",
+            pciVendorID: 0x14E4, pciDeviceID: 0x4433, pciName: "pci14e4,4433"
+        )
+        #expect(broadcom.model == "Broadcom BCM4387")
+
+        let ethernet = InterfaceSample.resolveHardwareIdentity(
+            vendor: "Realtek", model: "8127 (10 GbE)", wifiHardwareVersion: nil,
+            pciVendorID: nil, pciDeviceID: nil, pciName: nil
+        )
+        #expect(ethernet.model == "Realtek 8127 (10 GbE)")
     }
 }

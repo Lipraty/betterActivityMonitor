@@ -92,6 +92,7 @@ struct InterfaceSample: Identifiable, Sendable {
     let id: String
     let name: String?
     let hardwareModel: String?
+    let hardwareDetail: String?
     let macAddress: String?
     let mtu: UInt32?
     let linkSpeedBitsPerSecond: UInt64?
@@ -114,7 +115,7 @@ struct InterfaceSample: Identifiable, Sendable {
     init(id: String, name: String?, addresses: Metric<[String]>,
          receiveBytesPerSecond: Metric<Double>, sendBytesPerSecond: Metric<Double>,
          wifi: WiFiLink?, isPhysical: Bool? = nil, isWiFi: Bool? = nil,
-         hardwareModel: String? = nil, macAddress: String? = nil, mtu: UInt32? = nil,
+         hardwareModel: String? = nil, hardwareDetail: String? = nil, macAddress: String? = nil, mtu: UInt32? = nil,
          linkSpeedBitsPerSecond: UInt64? = nil, mediaSubType: String? = nil, mediaOptions: [String] = [],
          gateway: String? = nil, dnsServers: [String] = [],
          totalReceivedBytes: Metric<UInt64> = .unavailable(.temporarilyUnavailable),
@@ -123,6 +124,7 @@ struct InterfaceSample: Identifiable, Sendable {
         self.id = id
         self.name = name
         self.hardwareModel = hardwareModel
+        self.hardwareDetail = hardwareDetail
         self.macAddress = macAddress
         self.mtu = mtu
         self.linkSpeedBitsPerSecond = linkSpeedBitsPerSecond
@@ -182,6 +184,66 @@ struct InterfaceSample: Identifiable, Sendable {
         case (nil, let d?): return d
         case (nil, nil): return nil
         }
+    }
+
+    static func resolveHardwareIdentity(
+        vendor: String?, model: String?, wifiHardwareVersion: String?,
+        pciVendorID: UInt16?, pciDeviceID: UInt16?, pciName: String?
+    ) -> (model: String?, detail: String?) {
+        if vendor != nil || model != nil {
+            let combined: String? = switch (vendor, model) {
+            case (let v?, let m?): m.localizedCaseInsensitiveContains(v) ? m : "\(v) \(m)"
+            case (nil, let m?): m
+            case (let v?, nil): v
+            case (nil, nil): nil
+            }
+            return (combined, nil)
+        }
+
+        let vendorName: String? = switch pciVendorID {
+        case 0x106B: "Apple"
+        case 0x14E4: "Broadcom"
+        case 0x8086: "Intel"
+        case 0x10EC: "Realtek"
+        case 0x17CB: "Qualcomm"
+        case 0x14C3: "MediaTek"
+        default: nil
+        }
+
+        var chip: String?
+        if let hw = wifiHardwareVersion {
+            if let range = hw.range(of: #"core80211\s*\[[^\]]*\b(N\d+)[_\s\]]"#, options: .regularExpression) {
+                let slice = hw[range]
+                if let tokenRange = slice.range(of: #"\bN\d+"#, options: .regularExpression) {
+                    chip = String(slice[tokenRange])
+                }
+            } else if let range = hw.range(of: #"\bBCM[0-9A-Za-z]+\b"#, options: .regularExpression) {
+                chip = String(hw[range])
+            }
+        }
+
+        let resolvedModel: String?
+        if let vendorName, let chip {
+            resolvedModel = "\(vendorName) \(chip)"
+        } else if let chip {
+            resolvedModel = chip
+        } else if let vendorName {
+            if let pciName, !pciName.isEmpty {
+                resolvedModel = "\(vendorName) (\(pciName))"
+            } else if let pciDeviceID {
+                resolvedModel = String(format: "%@ (0x%04X)", vendorName, pciDeviceID)
+            } else {
+                resolvedModel = vendorName
+            }
+        } else {
+            resolvedModel = nil
+        }
+
+        let detailParts = [wifiHardwareVersion, pciName].compactMap { value -> String? in
+            guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+            return trimmed
+        }
+        return (resolvedModel, detailParts.isEmpty ? nil : detailParts.joined(separator: " · "))
     }
 }
 

@@ -214,7 +214,10 @@ final class PerformanceView: NSView {
             let received = adapter?.receiveBytesPerSecond ?? sample.networkReceiveBytesPerSecond
             let sent = adapter?.sendBytesPerSecond ?? sample.networkSendBytesPerSecond
             let adapterSubtitle = [adapter?.hardwareModel, adapter?.id].compactMap { $0 }.joined(separator: " · ")
-            model.show(adapterSubtitle, hint: adapterSubtitle.isEmpty ? nil : adapterSubtitle)
+            let adapterHint = [adapterSubtitle, adapter?.hardwareDetail]
+                .compactMap { value -> String? in guard let value, !value.isEmpty else { return nil }; return value }
+                .joined(separator: "\n")
+            model.show(adapterSubtitle, hint: adapterHint.isEmpty ? nil : adapterHint)
             primary.show(target, tr("Receive  ·  Dashed: send", "接收  ·  虚线：发送"), target.reading(sample).map(Resource.throughput))
             key(0, tr("Send", "发送"), sent, Resource.throughput)
             if let adapter, adapter.totalSentBytes.value != nil {
