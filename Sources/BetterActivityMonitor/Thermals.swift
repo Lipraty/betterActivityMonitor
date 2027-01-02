@@ -209,10 +209,18 @@ final class ThermalSampler {
         guard IOServiceOpen(service, mach_task_self_, 0, &conn) == KERN_SUCCESS else { return }
         connection = conn
 
-        guard let countBytes = readRawKey(code: Self.fourCC("#KEY")), countBytes.count >= 4 else { return }
+        guard let countBytes = readRawKey(code: Self.fourCC("#KEY")), countBytes.count >= 4 else {
+            IOServiceClose(connection)
+            connection = 0
+            return
+        }
         let totalKeys = (UInt32(countBytes[0]) << 24) | (UInt32(countBytes[1]) << 16)
             | (UInt32(countBytes[2]) << 8) | UInt32(countBytes[3])
-        guard totalKeys > 0, totalKeys < 100_000 else { return }
+        guard totalKeys > 0, totalKeys < 100_000 else {
+            IOServiceClose(connection)
+            connection = 0
+            return
+        }
 
         var candidates: [SMCSensorKey] = []
         let interestedPrefixes = ["Tp", "Te", "Tg", "Tf", "Tm", "TW", "TH", "TC", "TG", "TM"]

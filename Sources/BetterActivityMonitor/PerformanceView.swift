@@ -11,6 +11,7 @@ final class PerformanceView: NSView {
     private let details = (0..<20).map { _ in Fact(large: false) }
     private var detailCount = 0
     private var highlightRows = 0
+    private var lastUsedPositions = 0
     var onMenu: (() -> NSMenu?)?
     override var isFlipped: Bool { true }
 
@@ -370,9 +371,11 @@ final class PerformanceView: NSView {
             detail(tr("Tiler", "分块器"), gpu.tilerPercent, Format.percent)
             if !gpu.isUnified { detail(tr("Video memory", "显存"), gpu.totalBytes, Format.bytes) }
         }
-        if changedTitle || previousDetails != detailCount || previousRows != highlightRows || secondary.isHidden == hasSecondary {
+        if changedTitle || previousDetails != detailCount || previousRows != highlightRows
+            || lastUsedPositions != usedPositions || secondary.isHidden == hasSecondary {
             needsLayout = true
         }
+        lastUsedPositions = usedPositions
         secondary.isHidden = !hasSecondary
         for (position, fact) in highlights.enumerated() where usedPositions & (1 << position) == 0 { fact.isHidden = true }
         for fact in details.dropFirst(detailCount) { fact.isHidden = true }
@@ -500,6 +503,7 @@ private final class Fact: NSView {
                 lastBadgeText = nil
                 lastBadgeColor = nil
                 lastBaseText = nil
+                value.textColor = .labelColor
                 value.stringValue = ""
             }
             lastBaseText = text
