@@ -74,6 +74,7 @@ struct InterfaceSample: Identifiable, Sendable {
     let addresses: Metric<[String]>
     let receiveBytesPerSecond: Metric<Double>
     let sendBytesPerSecond: Metric<Double>
+    let wifi: WiFiLink?
 }
 
 struct GPUSample: Sendable {
@@ -113,12 +114,12 @@ final class SystemSampler {
         mach_port_deallocate(mach_task_self_, host)
     }
 
-    func sample(elapsed: Double?) -> SystemSample {
+    func sample(elapsed: Double?, refreshWiFi: Bool = false) -> SystemSample {
         let interval = elapsed.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
         let cpu = sampleCPU(reset: interval == nil)
         let memory = sampleMemory()
         let disks = hardware.disks(elapsed: interval)
-        let interfaces = hardware.interfaces(elapsed: interval)
+        let interfaces = hardware.interfaces(elapsed: interval, refreshWiFi: refreshWiFi)
 
         return SystemSample(
             cpu: cpu, memory: memory,

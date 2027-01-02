@@ -1,4 +1,5 @@
 import AppKit
+import CoreWLAN
 import Foundation
 import Testing
 @testable import BetterActivityMonitor
@@ -95,7 +96,7 @@ func coreGridFitsEveryTier(counts: [Int]) {
     let live = SystemSampler().sample(elapsed: nil)
     func title(_ id: String, _ name: String?) -> String {
         let interface = InterfaceSample(id: id, name: name, addresses: .unavailable(.notApplicable),
-                                        receiveBytesPerSecond: unavailable, sendBytesPerSecond: unavailable)
+                                        receiveBytesPerSecond: unavailable, sendBytesPerSecond: unavailable, wifi: nil)
         let sample = SystemSample(cpu: live.cpu, memory: live.memory, disks: [], interfaces: [interface], gpu: live.gpu,
                                   diskReadBytesPerSecond: unavailable, diskWriteBytesPerSecond: unavailable,
                                   networkReceiveBytesPerSecond: unavailable, networkSendBytesPerSecond: unavailable)
@@ -106,4 +107,46 @@ func coreGridFitsEveryTier(counts: [Int]) {
     #expect(title("utun4", "Office VPN") == "Office VPN (utun4)")
     #expect(title("utun5", nil) == tr("Tunnel", "隧道") + " (utun5)")
     #expect(title("anpi0", nil) == Resource.network.title + " (anpi0)")
+}
+
+@Test func wifiGenerationsFollowTheModeAndBand() {
+    #expect(WiFiLink.phyMode(.mode11be, band: .band6GHz) == "802.11be (Wi-Fi 7)")
+    #expect(WiFiLink.phyMode(.mode11ax, band: .band6GHz) == "802.11ax (Wi-Fi 6E)")
+    #expect(WiFiLink.phyMode(.mode11ax, band: .band5GHz) == "802.11ax (Wi-Fi 6)")
+    #expect(WiFiLink.phyMode(.mode11ax, band: nil) == "802.11ax (Wi-Fi 6)")
+    #expect(WiFiLink.phyMode(.modeNone, band: nil) == nil)
+    #expect(WiFiLink.channel(85, band: .band6GHz, width: .width160MHz) == "85 (6 GHz, 160 MHz)")
+    #expect(WiFiLink.channel(6, band: .band2GHz, width: .widthUnknown) == "6 (2.4 GHz)")
+    #expect(WiFiLink.channel(1, band: .bandUnknown, width: .widthUnknown) == "1")
+    #expect(WiFiLink.security(.wpa3Personal) == "WPA3 Personal")
+    #expect(WiFiLink.security(.unknown) == nil)
+}
+
+@Test @MainActor func wifiDetailsFitBesideEveryAddress() {
+    let rate = Metric<Double>.available(1)
+    let live = SystemSampler().sample(elapsed: nil)
+    let link = WiFiLink(phyMode: "802.11be (Wi-Fi 7)", transmitRate: 1921, channel: "85 (6 GHz, 160 MHz)",
+                        signal: -32, noise: -97, security: "WPA3 Personal")
+    let addresses = (1...6).map { "10.0.0.\($0)" } + (1...6).map { "fe80::\($0)" }
+    let interface = InterfaceSample(id: "en0", name: "Wi-Fi", addresses: .available(addresses),
+                                    receiveBytesPerSecond: rate, sendBytesPerSecond: rate, wifi: link)
+    let sample = SystemSample(cpu: live.cpu, memory: live.memory, disks: [], interfaces: [interface], gpu: live.gpu,
+                              diskReadBytesPerSecond: rate, diskWriteBytesPerSecond: rate,
+                              networkReceiveBytesPerSecond: rate, networkSendBytesPerSecond: rate)
+    let snapshot = Snapshot(time: 1, gap: false, system: sample, processes: [], sessions: [:], history: [],
+                            since: nil, historyError: nil, sampleMilliseconds: 1)
+    let timeline = Timeline()
+    timeline.append(snapshot)
+    let view = PerformanceView(timeline: timeline)
+    view.frame = NSRect(x: 0, y: 0, width: 520, height: 480)
+    view.update(snapshot, target: .network("en0"))
+    view.layoutSubtreeIfNeeded()
+    func labels(_ view: NSView) -> [String] {
+        view.isHidden ? [] : ((view as? NSTextField).map { [$0.stringValue] } ?? []) + view.subviews.flatMap(labels)
+    }
+    let visible = labels(view)
+    for text in ["Wi-Fi", "en0", "802.11be (Wi-Fi 7)", "1921 Mbps", "85 (6 GHz, 160 MHz)", "-32 / -97 dBm", "WPA3 Personal",
+                 "10.0.0.4, 10.0.0.5, 10.0.0.6", "fe80::4, fe80::5, fe80::6"] {
+        #expect(visible.contains(text), "missing \(text)")
+    }
 }

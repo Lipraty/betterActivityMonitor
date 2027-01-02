@@ -12,6 +12,7 @@ final class HardwareSampler {
     private var interfaceBuffer = [ifmibdata](repeating: ifmibdata(), count: 32)
     private var interfaceCounters: [String: (received: UInt64, sent: UInt64)] = [:]
     private let configuration = NetworkConfiguration()
+    private let wifi = WiFiSampler()
 
     deinit {
         if accelerator != 0 { IOObjectRelease(accelerator) }
@@ -96,7 +97,7 @@ final class HardwareSampler {
         )
     }
 
-    func interfaces(elapsed: Double?) -> Metric<[InterfaceSample]> {
+    func interfaces(elapsed: Double?, refreshWiFi: Bool) -> Metric<[InterfaceSample]> {
         // getifaddrs returns 32-bit counters. IFALLDATA obtains every if_data64 in one syscall.
         var mib = [CTL_NET, PF_LINK, NETLINK_GENERIC, IFMIB_IFALLDATA, 0, IFDATA_GENERAL]
         let stride = MemoryLayout<ifmibdata>.stride
@@ -115,6 +116,7 @@ final class HardwareSampler {
             return .unavailable(reason)
         }
         configuration.refresh()
+        let links = wifi.links(refresh: refreshWiFi)
         var next: [String: (received: UInt64, sent: UInt64)] = [:]
         var rows: [InterfaceSample] = []
         let up = UInt32(IFF_UP | IFF_RUNNING)
@@ -131,7 +133,7 @@ final class HardwareSampler {
             next[name] = (current.ifi_ibytes, current.ifi_obytes)
             rows.append(InterfaceSample(
                 id: name, name: configuration.name(name), addresses: configuration.addresses(name),
-                receiveBytesPerSecond: received.rate(elapsed), sendBytesPerSecond: sent.rate(elapsed)
+                receiveBytesPerSecond: received.rate(elapsed), sendBytesPerSecond: sent.rate(elapsed), wifi: links[name]
             ))
         }
         interfaceCounters = next
