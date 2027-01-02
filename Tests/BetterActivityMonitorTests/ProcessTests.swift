@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 import Testing
@@ -69,6 +70,74 @@ import Testing
         }
         #expect(projection.rows(jobs).map { $0.name }.sorted() == expected.sorted())
     }
+}
+
+@Test @MainActor func revisitingServicesKeepsColumnWidthsButResetsSearchAndSelection() throws {
+    _ = NSApplication.shared
+    let pane = DetailPane()
+    pane.view.frame = NSRect(x: 0, y: 0, width: 960, height: 560)
+    pane.present(.services)
+    func list() throws -> NSTableView {
+        let scroll = try #require(pane.table.subviews.compactMap { $0 as? NSScrollView }.first)
+        return try #require(scroll.documentView as? NSTableView)
+    }
+    func service(_ name: String) -> TableRow {
+        .service(LaunchdJob(label: name, domain: .system, pid: .unavailable(.notApplicable),
+                           lastExit: .unavailable(.notApplicable), state: .stopped, source: nil,
+                           program: nil, plistURL: nil, canStart: false))
+    }
+    let old = service("old")
+    pane.table.update(records: [old])
+    pane.table.search = "old"
+    pane.table.select(old.id)
+    #expect(pane.table.selected?.id == old.id)
+    let path = NSUserInterfaceItemIdentifier(Column.path.rawValue)
+    let column = try #require(try list().tableColumn(withIdentifier: path))
+    column.width = 285
+
+    pane.present(.details)
+    pane.present(.services)
+    #expect(try list().tableColumn(withIdentifier: path)?.width == 285)
+    #expect(pane.table.search.isEmpty)
+    #expect(pane.table.selected == nil)
+    pane.table.search = "new"
+    pane.table.update(records: [old, service("new")])
+    #expect(pane.table.rows.map { $0.name } == ["new"])
+    #expect(pane.table.selected == nil)
+}
+
+@Test @MainActor func tableValuesFollowColumnsAndExposeUpdatedReadings() throws {
+    _ = NSApplication.shared
+    let pane = DetailPane()
+    let window = NSWindow(contentViewController: pane)
+    window.setContentSize(NSSize(width: 960, height: 400))
+    pane.present(.services)
+    let scroll = try #require(pane.table.subviews.compactMap { $0 as? NSScrollView }.first)
+    let list = try #require(scroll.documentView as? NSTableView)
+    func display(_ pid: Metric<Int32>) {
+        let jobs = (0..<40).map { i in
+            TableRow.service(LaunchdJob(label: "example.\(i)", domain: .system, pid: pid,
+                                        lastExit: .unavailable(.notApplicable), state: .running, source: nil,
+                                        program: "/bin/example", plistURL: nil, canStart: false))
+        }
+        pane.table.update(records: jobs)
+        window.contentView?.superview?.layoutSubtreeIfNeeded()
+    }
+    display(.unavailable(.permissionDenied))
+    #expect(list.visibleRect.minY + scroll.contentView.contentInsets.top <= list.rect(ofRow: 0).minY)
+    let id = NSUserInterfaceItemIdentifier(Column.pid.rawValue)
+    let index = list.column(withIdentifier: id)
+    let before = try #require(list.view(atColumn: index, row: 0, makeIfNecessary: false))
+    #expect(before.accessibilityValue() as? String == "—")
+    #expect(before.accessibilityHelp() == MetricAvailability.permissionDenied.explanation)
+    list.tableColumns[index].width = 96
+    list.moveColumn(index, toColumn: 3)
+    display(.available(1234))
+    let after = try #require(list.view(atColumn: 3, row: 0, makeIfNecessary: false))
+    #expect(list.convert(after.bounds, from: after) == list.frameOfCell(atColumn: 3, row: 0))
+    #expect(after.accessibilityLabel() == "PID")
+    #expect(after.accessibilityValue() as? String == "1234")
+    #expect(after.toolTip == nil)
 }
 
 @Test func rejectsReusedPIDBeforeControllingOwnedChild() throws {

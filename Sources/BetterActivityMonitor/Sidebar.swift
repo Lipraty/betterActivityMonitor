@@ -211,7 +211,9 @@ final class Sidebar: NSViewController, NSTableViewDataSource, NSTableViewDelegat
 }
 
 final class DetailPane: NSViewController {
-    let table = ActivityTable()
+    // Keep each visited table attached so AppKit can reuse its columns and visible row views.
+    private(set) var table = ActivityTable()
+    private lazy var tables = [Page.processes: table]
     let timeline = Timeline()
     lazy var performance = PerformanceSplit(timeline: timeline)
     let toolbarTitle = NSStackView()
@@ -287,11 +289,26 @@ final class DetailPane: NSViewController {
         let next: NSView
         if let settings { next = settings }
         else if page == .performance { next = performance }
-        else { next = table; table.configure(page) }
+        else {
+            if let existing = tables[page] {
+                table = existing
+            } else {
+                let newTable = ActivityTable(frame: container.bounds)
+                newTable.onSelection = table.onSelection
+                newTable.onOpen = table.onOpen
+                newTable.onMenu = table.onMenu
+                tables[page] = newTable
+                table = newTable
+            }
+            next = table
+            table.configure(page)
+        }
         if next !== current {
             let previousSettings = current as? SettingsView
-            current?.removeFromSuperview()
-            next.fill(container)
+            if let previousSettings { previousSettings.removeFromSuperview() }
+            else { current?.isHidden = true }
+            if next.superview == nil { next.fill(container) }
+            next.isHidden = false
             current = next
             if let settings, let previousSettings {
                 view.layoutSubtreeIfNeeded()

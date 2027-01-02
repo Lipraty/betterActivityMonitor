@@ -88,8 +88,8 @@ extension MonitorWindow: NSToolbarDelegate, NSSearchFieldDelegate {
         case .settings: tr("Search settings", "搜索设置")
         }
         if let toolbar = window?.toolbar {
-            // Diff only the page actions. Keep the search field, its editor and the sidebar attached.
-            toolbar.itemIdentifiers = toolbarDefaultItemIdentifiers(toolbar)
+            let ids = toolbarDefaultItemIdentifiers(toolbar)
+            if toolbar.itemIdentifiers != ids { toolbar.itemIdentifiers = ids }
         } else {
             searchItem.searchField.delegate = self
             // AppKit grows the field when space permits, but enforces this width on focus.
@@ -104,6 +104,22 @@ extension MonitorWindow: NSToolbarDelegate, NSSearchFieldDelegate {
             toolbar.delegate = self
             window?.toolbar = toolbar
         }
+        updatePageCommands()
+    }
+
+    private func updatePageCommands() {
+        for item in window?.toolbar?.items ?? [] {
+            let visible: Bool
+            switch item.itemIdentifier {
+            case .endTask: visible = page == .processes || page == .details
+            case .info: visible = page == .processes || page == .details || page == .startup
+            case .enable, .disable: visible = page == .startup
+            case .users: visible = page == .users
+            case .startJob, .stopJob, .restartJob: visible = page == .services
+            default: continue
+            }
+            if item.isHidden == visible { item.isHidden = !visible }
+        }
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -111,14 +127,7 @@ extension MonitorWindow: NSToolbarDelegate, NSSearchFieldDelegate {
             ? [.navigation] : [.flexibleSpace, .navigation, .divider]
         ids += [.heading, .flexibleSpace, searchItem.itemIdentifier, .flexibleSpace]
         guard page != .settings else { return ids }
-        ids.append(.newTask)
-        switch page {
-        case .processes, .details: ids += [.endTask, .info]
-        case .startup: ids += [.enable, .disable, .info]
-        case .users: ids.append(.users)
-        case .services: ids += [.startJob, .stopJob, .restartJob]
-        default: break
-        }
+        ids += [.newTask, .endTask, .enable, .disable, .info, .users, .startJob, .stopJob, .restartJob]
         ids += [.more, .space, .pause, .refresh]
         return ids
     }
@@ -200,7 +209,10 @@ extension MonitorWindow: NSToolbarDelegate, NSSearchFieldDelegate {
         let collapsed = split.splitViewItems[0].isCollapsed
         guard sidebar.view.isHidden != collapsed else { return }
         sidebar.view.isHidden = collapsed
-        if let toolbar = window?.toolbar { toolbar.itemIdentifiers = toolbarDefaultItemIdentifiers(toolbar) }
+        if let toolbar = window?.toolbar {
+            toolbar.itemIdentifiers = toolbarDefaultItemIdentifiers(toolbar)
+            updatePageCommands()
+        }
     }
 
     @objc func toggleNavigation() {

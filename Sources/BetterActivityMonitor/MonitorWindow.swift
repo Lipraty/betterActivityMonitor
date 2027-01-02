@@ -156,7 +156,8 @@ final class MonitorWindow: NSWindowController, NSWindowDelegate {
             if page.usesActivityTable, !searchItem.searchField.stringValue.isEmpty {
                 pane.table.search = searchItem.searchField.stringValue
             }
-            display()
+            // Other pages omit history. Wait for its own snapshot instead of projecting a false empty list.
+            if page != .history { display() }
         }
         configureToolbar()
         if page == .startup || page == .services { loadJobs() }

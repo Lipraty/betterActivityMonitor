@@ -15,7 +15,7 @@ final class MonitorCell: NSTableCellView {
         cache.countLimit = 128
         return cache
     }()
-    private let label = NSTextField.label()
+    private lazy var value = NSTextFieldCell(textCell: "")
     private var arrow: NSButton?
     private var count: NSTextField?
     private var icon: NSImageView?
@@ -36,26 +36,16 @@ final class MonitorCell: NSTableCellView {
         self.column = column
         super.init(frame: .zero)
         identifier = .init(column.rawValue)
-        label.alignment = column.numeric ? .right : .left
-        textField = label
-        addSubview(label)
-        if column == .path { label.lineBreakMode = .byTruncatingMiddle }
         if column == .name {
-            let count = NSTextField.label(size: 12, color: .secondaryLabelColor, numeric: true)
-            self.count = count
-            addSubview(count)
-            let icon = NSImageView()
-            icon.imageScaling = .scaleProportionallyUpOrDown
-            icon.contentTintColor = .secondaryLabelColor
-            self.icon = icon
-            imageView = icon
-            addSubview(icon)
-            let arrow = NSButton(title: "", target: self, action: #selector(toggle))
-            arrow.bezelStyle = .disclosure
-            arrow.setButtonType(.pushOnPushOff)
-            arrow.controlSize = .small
-            self.arrow = arrow
-            addSubview(arrow)
+            let label = NSTextField.label()
+            textField = label
+            addSubview(label)
+        } else {
+            value.alignment = column.numeric ? .right : .left
+            value.lineBreakMode = column == .path ? .byTruncatingMiddle : .byTruncatingTail
+            value.usesSingleLineMode = true
+            setAccessibilityElement(true)
+            setAccessibilityRole(.staticText)
         }
     }
     required init?(coder: NSCoder) { nil }
@@ -69,24 +59,21 @@ final class MonitorCell: NSTableCellView {
 
     override func layout() {
         super.layout()
-        var text = Self.textFrame(in: bounds, name: column == .name, dense: dense)
-        guard let arrow, let icon, let count else {
-            label.frame = text
-            return
-        }
+        guard let label = textField else { return }
+        var text = Self.textFrame(in: bounds, name: true, dense: dense)
         var x = text.minX + inset
-        if !arrow.isHidden && kind != .section {
+        if let arrow, !arrow.isHidden && kind != .section {
             arrow.frame = CGRect(x: x, y: round(bounds.midY - 8), width: 16, height: 16)
             x += 18
         }
-        if !icon.isHidden {
+        if let icon, !icon.isHidden {
             let size: CGFloat = dense ? 14 : 17
             icon.frame = CGRect(x: x, y: round(bounds.midY - size / 2), width: size, height: size)
             x += size + 6
         }
         text.size.width = max(1, text.maxX - x)
         text.origin.x = x
-        if !count.isHidden {
+        if let count, !count.isHidden {
             // intrinsicContentSize describes the alignment rect; frames also need the cell's text insets.
             let end = text.maxX
             let naturalWidth = ceil(count.fittingSize.width)
@@ -95,7 +82,7 @@ final class MonitorCell: NSTableCellView {
             let width = min(naturalWidth, max(0, end - text.maxX - 2))
             count.frame = NSRect(x: text.maxX + 2, y: text.minY, width: width, height: text.height)
             if kind == .section {
-                arrow.frame = NSRect(x: count.frame.maxX + 2, y: round(bounds.midY - 8), width: 16, height: 16)
+                arrow?.frame = NSRect(x: count.frame.maxX + 2, y: round(bounds.midY - 8), width: 16, height: 16)
             }
         }
         label.frame = text
@@ -111,9 +98,42 @@ final class MonitorCell: NSTableCellView {
             NSRect(x: 0, y: 0, width: 1 / (window?.backingScaleFactor ?? 1), height: bounds.height).fill()
         }
         super.draw(dirtyRect)
+        if column != .name {
+            value.backgroundStyle = backgroundStyle
+            // Match the text inset of the name column's unbordered NSTextField.
+            let rect = Self.textFrame(in: bounds, name: false, dense: dense)
+            value.drawInterior(withFrame: rect.offsetBy(dx: 0, dy: 2), in: self)
+        }
+    }
+
+    override var backgroundStyle: NSView.BackgroundStyle {
+        didSet { if oldValue != backgroundStyle { needsDisplay = true } }
+    }
+
+    override func accessibilityHelp() -> String? { toolTip ?? super.accessibilityHelp() }
+
+    private func show(_ text: String, hint: String? = nil) {
+        if value.stringValue != text {
+            value.stringValue = text
+            setAccessibilityValue(text)
+            needsDisplay = true
+        }
+        if toolTip != hint { toolTip = hint }
+    }
+
+    private func show<T>(_ metric: Metric<T>, _ format: (T) -> String) {
+        show(metric.value.map(format) ?? "—", hint: metric.availability.explanation)
     }
 
     private func setIcon(symbol: String?, path: String?) {
+        if icon == nil && (path != nil || symbol != nil) {
+            let image = NSImageView()
+            image.imageScaling = .scaleProportionallyUpOrDown
+            image.contentTintColor = .secondaryLabelColor
+            self.icon = image
+            imageView = image
+            addSubview(image)
+        }
         guard let icon, path != iconPath || symbol != iconSymbol || icon.image == nil else { return }
         iconSymbol = symbol
         iconPath = path
@@ -133,12 +153,28 @@ final class MonitorCell: NSTableCellView {
     }
 
     private func configureName(_ row: TableRow, expanded: Bool, indent: Bool) {
+        if row.expandable && arrow == nil {
+            let button = NSButton(frame: .zero)
+            button.title = ""
+            button.target = self
+            button.action = #selector(toggle)
+            button.bezelStyle = .disclosure
+            button.setButtonType(.pushOnPushOff)
+            button.controlSize = .small
+            arrow = button
+            addSubview(button)
+        }
         arrow?.isHidden = !row.expandable
         arrow?.state = expanded ? .on : .off
         inset = indent && !row.expandable ? 18 : 0
         let title = row.name
         var symbol: String?
         var iconPath: String?
+        if count == nil && (row.expandable || displayedPage == .startup) {
+            let field = NSTextField.label(size: 12, color: .secondaryLabelColor, numeric: true)
+            count = field
+            addSubview(field)
+        }
         count?.isHidden = !row.expandable
         switch row {
         case .section(_, let total):
@@ -167,7 +203,7 @@ final class MonitorCell: NSTableCellView {
         case .service: break
         }
         setIcon(symbol: symbol, path: iconPath)
-        label.show(title, hint: displayedPage == .services ? title : row.path ?? title)
+        textField?.show(title, hint: displayedPage == .services ? title : row.path ?? title)
         if row.expandable { arrow?.setAccessibilityLabel(title) }
         needsLayout = true
     }
@@ -176,16 +212,16 @@ final class MonitorCell: NSTableCellView {
         let preferences = Preferences.shared
         let isCompact = preferences[.compact] == 1
         let section = row.kind == .section
-        let changed = row.id != displayedID || page != displayedPage || row.kind != kind || compact != isCompact
-        if changed {
-            displayedID = row.id
+        let styleChanged = page != displayedPage || row.kind != kind || compact != isCompact
+        if styleChanged {
             displayedPage = page
             kind = row.kind
             compact = isCompact
             let size: CGFloat = section ? 14 : (dense || compact || kind == .child ? 12 : 13)
             let weight: NSFont.Weight = section ? .semibold : .regular
-            label.font = column.numeric ? .monospacedDigitSystemFont(ofSize: size, weight: weight) : .systemFont(ofSize: size, weight: weight)
-            if column == .name { label.textColor = .labelColor }
+            let font: NSFont = column.numeric ? .monospacedDigitSystemFont(ofSize: size, weight: weight) : .systemFont(ofSize: size, weight: weight)
+            if column == .name { textField?.font = font }
+            else { value.font = font; needsDisplay = true }
         }
         if column == .name {
             let count: Int = switch row {
@@ -193,7 +229,9 @@ final class MonitorCell: NSTableCellView {
             case .section(_, let count): count
             default: 1
             }
-            if changed || nameState?.count != count || nameState?.expanded != expanded || nameState?.indent != indent {
+            if styleChanged || row.id != displayedID || nameState?.count != count || nameState?.expanded != expanded
+                || nameState?.indent != indent || textField?.stringValue != row.name {
+                displayedID = row.id
                 configureName(row, expanded: expanded, indent: indent)
                 nameState = (expanded, count, indent)
             }
@@ -201,7 +239,7 @@ final class MonitorCell: NSTableCellView {
         }
         var intensity: Double?
         if section {
-            label.show("")
+            show("")
         } else if case .history(let item) = row {
             switch column {
             case .cpuTime:
@@ -210,58 +248,58 @@ final class MonitorCell: NSTableCellView {
             case .disk:
                 history(item.diskBytes, missing: max(item.readUnavailableCount, item.writeUnavailableCount), Format.bytes)
                 intensity = item.diskBytes.value.map { Double($0) / 1_048_576 }
-            case .network: label.show("—", hint: MetricAvailability.unsupported.explanation)
+            case .network: show("—", hint: MetricAvailability.unsupported.explanation)
             default: text(row)
             }
         } else if case .service(let job) = row, column == .pid {
-            label.show(job.pid, String.init)
+            show(job.pid, String.init)
         } else if case .startup(let app) = row, column == .status {
-            label.show(row.status, hint: app.enabled.availability.explanation)
+            show(row.status, hint: app.enabled.availability.explanation)
         } else if column == .impact {
-            label.show("—", hint: tr("macOS does not rate LaunchAgent startup impact.", "macOS 不提供启动代理的启动影响评级。"))
+            show("—", hint: tr("macOS does not rate LaunchAgent startup impact.", "macOS 不提供启动代理的启动影响评级。"))
         } else if let usage = row.usage {
             switch column {
             case .cpu:
-                label.show(usage.cpu, Format.percent)
+                show(usage.cpu, Format.percent)
                 intensity = usage.cpu.value
             case .memory:
                 let share = usage.memory.flatMap { used in totalMemory.map { Double(used) / Double($0) * 100 } }
-                if preferences[.memoryPercent] == 1 { label.show(share, Format.percent) }
-                else { label.show(usage.memory, Format.bytes) }
+                if preferences[.memoryPercent] == 1 { show(share, Format.percent) }
+                else { show(usage.memory, Format.bytes) }
                 intensity = share.value
             case .disk:
                 if preferences[.diskPercent] == 1 {
                     let share = usage.diskRate.flatMap { rate -> Metric<Double> in
                         diskTotal > 0 ? .available(min(100, rate / diskTotal * 100)) : .unavailable(.notApplicable)
                     }
-                    label.show(share, Format.percent)
-                } else { label.show(usage.diskRate, Format.rate) }
+                    show(share, Format.percent)
+                } else { show(usage.diskRate, Format.rate) }
                 intensity = usage.diskRate.value.map { $0 / 1_048_576 }
             case .gpu:
-                label.show("—", hint: tr("No GPU usage counter per process in libproc.", "libproc 不提供单个进程的 GPU 使用率。"))
+                show("—", hint: tr("No GPU usage counter per process in libproc.", "libproc 不提供单个进程的 GPU 使用率。"))
             case .network:
-                label.show("—", hint: tr("macOS does not provide per-process network rates through libproc.", "macOS 的 libproc 不提供单个进程的网络速率。"))
-            case .power: label.show(usage.power) { String(format: "%.3f W", $0) }
-            case .read: label.show(usage.readRate, Format.rate)
-            case .write: label.show(usage.writeRate, Format.rate)
+                show("—", hint: tr("macOS does not provide per-process network rates through libproc.", "macOS 的 libproc 不提供单个进程的网络速率。"))
+            case .power: show(usage.power) { String(format: "%.3f W", $0) }
+            case .read: show(usage.readRate, Format.rate)
+            case .write: show(usage.writeRate, Format.rate)
             default:
                 if let item = row.process {
                     switch column {
-                    case .pid: label.show(String(item.id.pid))
-                    case .parent: label.show(String(item.parent))
-                    case .nice: label.show(String(item.nice))
-                    case .cpuTime: label.show(item.cpuTime, Format.duration)
-                    case .threads: label.show(item.threads, String.init)
-                    case .files: label.show(item.files, String.init)
-                    case .path: label.show(item.metadata.path) { $0 }
+                    case .pid: show(String(item.id.pid))
+                    case .parent: show(String(item.parent))
+                    case .nice: show(String(item.nice))
+                    case .cpuTime: show(item.cpuTime, Format.duration)
+                    case .threads: show(item.threads, String.init)
+                    case .files: show(item.files, String.init)
+                    case .path: show(item.metadata.path) { $0 }
                     default: text(row)
                     }
                 } else { text(row) }
             }
         } else { text(row) }
-        let muted = label.stringValue == "—" || column == .path || (column == .status && page.processList)
+        let muted = value.stringValue == "—" || column == .path || (column == .status && page.processList)
         let color: NSColor = muted ? .secondaryLabelColor : .labelColor
-        if label.textColor != color { label.textColor = color }
+        if value.textColor != color { value.textColor = color; needsDisplay = true }
         let level = section || preferences[.heatmap] == 2 ? 0 : heatLevel(intensity, page: page)
         if heat != level { heat = level; needsDisplay = true }
     }
@@ -279,14 +317,14 @@ final class MonitorCell: NSTableCellView {
     }
 
     private func history<T>(_ metric: Metric<T>, missing: UInt64, _ format: (T) -> String) {
-        label.show(metric, format)
+        show(metric, format)
         if missing > 0 && metric.value != nil {
-            label.toolTip = tr("Total of observed values. Missing samples: ", "仅合计有效值，缺失样本数：") + String(missing)
+            toolTip = tr("Total of observed values. Missing samples: ", "仅合计有效值，缺失样本数：") + String(missing)
         }
     }
 
     private func text(_ row: TableRow) {
         let value = row.text(column)
-        label.show(value ?? "—", hint: value ?? MetricAvailability.notApplicable.explanation)
+        show(value ?? "—", hint: value ?? MetricAvailability.notApplicable.explanation)
     }
 }
