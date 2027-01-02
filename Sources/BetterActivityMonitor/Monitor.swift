@@ -69,7 +69,7 @@ actor Monitor {
             }
         }
         let rows = try processes.sample(elapsed: elapsed, details: page == .details, record: history?.record)
-        let stats = system.sample(elapsed: elapsed, refreshWiFi: page == .performance)
+        let stats = system.sample(elapsed: elapsed, refreshWiFi: page == .performance, refreshThermals: page == .performance)
         previousTime = start
         var items: [HistoryItem] = []
         if let history {

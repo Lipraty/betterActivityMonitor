@@ -148,6 +148,7 @@ extension MetricAvailability {
 enum Format {
     static func percent(_ value: Double) -> String { String(format: "%.1f%%", value) }
     static func decimal(_ value: Double) -> String { String(format: "%.1f", value) }
+    static func temperature(_ celsius: Double) -> String { String(format: "%.1f °C", celsius) }
     static func bytes(_ value: UInt64) -> String { size(Double(value)) }
     static func rate(_ value: Double) -> String { size(value) + "/s" }
 

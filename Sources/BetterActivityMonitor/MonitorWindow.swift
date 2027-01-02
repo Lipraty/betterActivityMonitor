@@ -164,7 +164,7 @@ final class MonitorWindow: NSWindowController, NSWindowDelegate {
         }
         configureToolbar()
         if page == .startup || page == .services { loadJobs() }
-        if latest != nil, page == .history || page == .users || page == .details {
+        if latest != nil, page == .performance || page == .history || page == .users || page == .details {
             if preferences.speed != .paused { requestSample() }
             else if page == .history { showPausedHistory() }
         }

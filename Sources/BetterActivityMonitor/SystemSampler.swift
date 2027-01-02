@@ -11,6 +11,23 @@ struct SystemSample: Sendable {
     let diskWriteBytesPerSecond: Metric<Double>
     let networkReceiveBytesPerSecond: Metric<Double>
     let networkSendBytesPerSecond: Metric<Double>
+    let wifiTemperature: Metric<ThermalReading>
+
+    init(cpu: CPUSample, memory: MemorySample, disks: [DiskSample], interfaces: [InterfaceSample],
+         gpu: GPUSample, diskReadBytesPerSecond: Metric<Double>, diskWriteBytesPerSecond: Metric<Double>,
+         networkReceiveBytesPerSecond: Metric<Double>, networkSendBytesPerSecond: Metric<Double>,
+         wifiTemperature: Metric<ThermalReading> = .unavailable(.unsupported)) {
+        self.cpu = cpu
+        self.memory = memory
+        self.disks = disks
+        self.interfaces = interfaces
+        self.gpu = gpu
+        self.diskReadBytesPerSecond = diskReadBytesPerSecond
+        self.diskWriteBytesPerSecond = diskWriteBytesPerSecond
+        self.networkReceiveBytesPerSecond = networkReceiveBytesPerSecond
+        self.networkSendBytesPerSecond = networkSendBytesPerSecond
+        self.wifiTemperature = wifiTemperature
+    }
 }
 
 struct CPUSample: Sendable {
@@ -30,6 +47,7 @@ struct CPUSample: Sendable {
     let uptimeSeconds: Metric<Double>
     /// One, five and fifteen minute averages, in that order.
     let loadAverage: Metric<[Double]>
+    let temperature: Metric<ThermalReading>
 }
 
 enum MemoryPressure: Sendable {
@@ -54,6 +72,7 @@ struct MemorySample: Sendable {
     let percent: Metric<Double>
     let pressurePercent: Metric<Double>
     let pressure: Metric<MemoryPressure>
+    let temperature: Metric<ThermalReading>
 }
 
 struct DiskSample: Identifiable, Sendable {
@@ -66,6 +85,7 @@ struct DiskSample: Identifiable, Sendable {
     let readIOPS: Metric<Double>
     let writeIOPS: Metric<Double>
     let latencyMilliseconds: Metric<Double>
+    let temperature: Metric<ThermalReading>
 }
 
 struct InterfaceSample: Identifiable, Sendable {
@@ -76,10 +96,11 @@ struct InterfaceSample: Identifiable, Sendable {
     let sendBytesPerSecond: Metric<Double>
     let wifi: WiFiLink?
     let isPhysical: Bool
+    let isWiFi: Bool
 
     init(id: String, name: String?, addresses: Metric<[String]>,
          receiveBytesPerSecond: Metric<Double>, sendBytesPerSecond: Metric<Double>,
-         wifi: WiFiLink?, isPhysical: Bool? = nil) {
+         wifi: WiFiLink?, isPhysical: Bool? = nil, isWiFi: Bool? = nil) {
         self.id = id
         self.name = name
         self.addresses = addresses
@@ -87,6 +108,7 @@ struct InterfaceSample: Identifiable, Sendable {
         self.sendBytesPerSecond = sendBytesPerSecond
         self.wifi = wifi
         self.isPhysical = isPhysical ?? !Self.isVirtualName(id)
+        self.isWiFi = isWiFi ?? (wifi != nil)
     }
 
     static func isVirtualName(_ id: String) -> Bool {
@@ -108,11 +130,13 @@ struct GPUSample: Sendable {
     /// Dedicated memory capacity; not applicable to a unified memory GPU.
     let totalBytes: Metric<UInt64>
     let isUnified: Bool
+    let temperature: Metric<ThermalReading>
 
     init(model: Metric<String>, coreCount: Metric<Int> = .unavailable(.unsupported),
          percent: Metric<Double>, rendererPercent: Metric<Double>, tilerPercent: Metric<Double>,
          usedBytes: Metric<UInt64>, allocatedBytes: Metric<UInt64> = .unavailable(.notApplicable),
-         totalBytes: Metric<UInt64>, isUnified: Bool) {
+         totalBytes: Metric<UInt64>, isUnified: Bool,
+         temperature: Metric<ThermalReading> = .unavailable(.unsupported)) {
         self.model = model
         self.coreCount = coreCount
         self.percent = percent
@@ -122,6 +146,7 @@ struct GPUSample: Sendable {
         self.allocatedBytes = allocatedBytes
         self.totalBytes = totalBytes
         self.isUnified = isUnified
+        self.temperature = temperature
     }
 }
 
@@ -151,20 +176,22 @@ final class SystemSampler {
         mach_port_deallocate(mach_task_self_, host)
     }
 
-    func sample(elapsed: Double?, refreshWiFi: Bool = false) -> SystemSample {
+    func sample(elapsed: Double?, refreshWiFi: Bool = false, refreshThermals: Bool = false) -> SystemSample {
         let interval = elapsed.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
-        let cpu = sampleCPU(reset: interval == nil)
-        let memory = sampleMemory()
-        let disks = hardware.disks(elapsed: interval)
+        let thermals = hardware.sampleThermals(refresh: refreshThermals)
+        let cpu = sampleCPU(reset: interval == nil, temperature: thermals.cpu)
+        let memory = sampleMemory(temperature: thermals.memory)
+        let disks = hardware.disks(elapsed: interval, refreshThermals: refreshThermals, internalFallback: thermals.internalSSD)
         let interfaces = hardware.interfaces(elapsed: interval, refreshWiFi: refreshWiFi)
 
         return SystemSample(
             cpu: cpu, memory: memory,
-            disks: disks.value ?? [], interfaces: interfaces.value ?? [], gpu: hardware.gpu(),
+            disks: disks.value ?? [], interfaces: interfaces.value ?? [], gpu: hardware.gpu(temperature: thermals.gpu),
             diskReadBytesPerSecond: disks.flatMap { Self.sum($0, \.readBytesPerSecond) },
             diskWriteBytesPerSecond: disks.flatMap { Self.sum($0, \.writeBytesPerSecond) },
             networkReceiveBytesPerSecond: interfaces.flatMap { Self.aggregateNetworkRate($0, \.receiveBytesPerSecond) },
-            networkSendBytesPerSecond: interfaces.flatMap { Self.aggregateNetworkRate($0, \.sendBytesPerSecond) }
+            networkSendBytesPerSecond: interfaces.flatMap { Self.aggregateNetworkRate($0, \.sendBytesPerSecond) },
+            wifiTemperature: thermals.wifi
         )
     }
 
@@ -185,7 +212,7 @@ final class SystemSampler {
         return .available(total)
     }
 
-    private func sampleCPU(reset: Bool) -> CPUSample {
+    private func sampleCPU(reset: Bool, temperature: Metric<ThermalReading>) -> CPUSample {
         var corePercents: [Metric<Double>] = []
         let utilization = readTicks(reset: reset, corePercents: &corePercents)
         var loads = [Double](repeating: 0, count: 3)
@@ -198,7 +225,8 @@ final class SystemSampler {
             virtualizationSupported: virtualizationSupported,
             threads: threadCount(), openFiles: number("kern.num_files"),
             uptimeSeconds: .available(Double(clock_gettime_nsec_np(CLOCK_MONOTONIC)) / 1e9),
-            loadAverage: received == 3 ? .available(loads) : .unavailable(.collectionFailed)
+            loadAverage: received == 3 ? .available(loads) : .unavailable(.collectionFailed),
+            temperature: temperature
         )
     }
 
@@ -259,7 +287,7 @@ final class SystemSampler {
         return .available(total)
     }
 
-    private func sampleMemory() -> MemorySample {
+    private func sampleMemory(temperature: Metric<ThermalReading>) -> MemorySample {
         let pages = readPages()
         let app = pages.flatMap { stats -> Metric<UInt64> in
             guard stats.internal_page_count >= stats.purgeable_count else {
@@ -304,7 +332,8 @@ final class SystemSampler {
             pressurePercent: number("kern.memorystatus_level").flatMap {
                 $0 <= 100 ? .available(100 - Double($0)) : .unavailable(.collectionFailed)
             },
-            pressure: pressure
+            pressure: pressure,
+            temperature: temperature
         )
     }
 

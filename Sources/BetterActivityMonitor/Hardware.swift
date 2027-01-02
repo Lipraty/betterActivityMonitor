@@ -14,12 +14,17 @@ final class HardwareSampler {
     private var interfaceCounters: [String: (received: UInt64, sent: UInt64)] = [:]
     private let configuration = NetworkConfiguration()
     private let wifi = WiFiSampler()
+    private let thermals = ThermalSampler()
 
     deinit {
         if accelerator != 0 { IOObjectRelease(accelerator) }
     }
 
-    func disks(elapsed: Double?) -> Metric<[DiskSample]> {
+    func sampleThermals(refresh: Bool) -> ThermalSnapshot {
+        thermals.sample(refresh: refresh)
+    }
+
+    func disks(elapsed: Double?, refreshThermals: Bool = false, internalFallback: Metric<ThermalReading> = .unavailable(.unsupported)) -> Metric<[DiskSample]> {
         var iterator: io_iterator_t = 0
         let result = IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOBlockStorageDriver"), &iterator)
         guard result == KERN_SUCCESS else {
@@ -45,6 +50,9 @@ final class HardwareSampler {
             if !disk.virtual {
                 if hasAttachedMedia(driver: service) {
                     let stats = property(service, "Statistics") as? NSDictionary
+                    if refreshThermals {
+                        disk.refreshTemperature(driver: service, internalFallback: internalFallback)
+                    }
                     rows.append(disk.sample(id: id, stats: stats, elapsed: elapsed))
                 } else {
                     disk.reset()
@@ -61,7 +69,7 @@ final class HardwareSampler {
         return .available(rows)
     }
 
-    func gpu() -> GPUSample {
+    func gpu(temperature: Metric<ThermalReading> = .unavailable(.unsupported)) -> GPUSample {
         if accelerator == 0 {
             accelerator = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAccelerator"))
             if accelerator != 0 {
@@ -104,7 +112,8 @@ final class HardwareSampler {
             model: model, coreCount: cores,
             percent: percent("Device Utilization %"), rendererPercent: percent("Renderer Utilization %"),
             tilerPercent: percent("Tiler Utilization %"),
-            usedBytes: used, allocatedBytes: allocated, totalBytes: total, isUnified: unified
+            usedBytes: used, allocatedBytes: allocated, totalBytes: total, isUnified: unified,
+            temperature: temperature
         )
     }
 
@@ -145,7 +154,7 @@ final class HardwareSampler {
             rows.append(InterfaceSample(
                 id: name, name: configuration.name(name), addresses: configuration.addresses(name),
                 receiveBytesPerSecond: received.rate(elapsed), sendBytesPerSecond: sent.rate(elapsed),
-                wifi: links[name], isPhysical: configuration.isPhysical(name)
+                wifi: links[name], isPhysical: configuration.isPhysical(name), isWiFi: configuration.isWiFi(name)
             ))
         }
         interfaceCounters = next
@@ -231,6 +240,9 @@ struct DiskState {
     let connection: Metric<String>
     let virtual: Bool
     private var previous: NSDictionary?
+    private var temperature: Metric<ThermalReading> = .unavailable(.temporarilyUnavailable)
+    private var lastTemperatureRead: Double?
+    private static let thermalRefreshSeconds = 5.0
 
     static func read(driver: io_registry_entry_t) -> Self? {
         var parent: io_registry_entry_t = 0
@@ -247,7 +259,25 @@ struct DiskState {
         virtual = connection.value == "Virtual Interface"
     }
 
-    mutating func reset() { previous = nil }
+    mutating func reset() {
+        previous = nil
+        temperature = .unavailable(.temporarilyUnavailable)
+        lastTemperatureRead = nil
+    }
+
+    mutating func refreshTemperature(driver: io_registry_entry_t, internalFallback: Metric<ThermalReading>) {
+        let now = monotonicSeconds()
+        if let lastTemperatureRead, now - lastTemperatureRead < Self.thermalRefreshSeconds { return }
+        lastTemperatureRead = now
+        let smart = NVMeSMARTThermal.readTemperature(forBlockDriver: driver)
+        if smart.value != nil {
+            temperature = smart
+        } else if connection.value == "Apple Fabric", internalFallback.value != nil {
+            temperature = internalFallback
+        } else {
+            temperature = smart
+        }
+    }
 
     mutating func sample(id: UInt64, stats: NSDictionary?, elapsed: Double?) -> DiskSample {
         defer { previous = stats }
@@ -272,7 +302,8 @@ struct DiskState {
             id: id, model: model, medium: medium, connection: connection,
             readBytesPerSecond: change("Bytes (Read)").rate(elapsed),
             writeBytesPerSecond: change("Bytes (Write)").rate(elapsed),
-            readIOPS: read.rate(elapsed), writeIOPS: write.rate(elapsed), latencyMilliseconds: latency
+            readIOPS: read.rate(elapsed), writeIOPS: write.rate(elapsed), latencyMilliseconds: latency,
+            temperature: temperature
         )
     }
 }
@@ -289,6 +320,7 @@ private final class NetworkConfiguration {
     private var addressesByName: [String: [String]]?
     private var names: [String: String] = [:]
     private var physical: Set<String> = []
+    private var wifiInterfaces: Set<String> = []
 
     init() {
         if let store { watching = SCDynamicStoreSetNotificationKeys(store, nil, patterns) }
@@ -305,6 +337,7 @@ private final class NetworkConfiguration {
         let services = configuredServices()
         var names = services.byInterface
         physical = services.physical
+        wifiInterfaces = services.wifi
         var addresses: [String: [String]] = [:]
         for (key, values) in states {
             let components = key.split(separator: "/")
@@ -339,22 +372,24 @@ private final class NetworkConfiguration {
         kSCNetworkInterfaceTypeBluetooth as String,
     ]
 
-    private func configuredServices() -> (byInterface: [String: String], byID: [String: String], physical: Set<String>) {
+    private func configuredServices() -> (byInterface: [String: String], byID: [String: String], physical: Set<String>, wifi: Set<String>) {
         var byInterface: [String: String] = [:]
         var byID: [String: String] = [:]
         var physical: Set<String> = []
+        var wifi: Set<String> = []
         for interface in SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] ?? [] {
             guard let id = SCNetworkInterfaceGetBSDName(interface) as String? else { continue }
             byInterface[id] = SCNetworkInterfaceGetLocalizedDisplayName(interface) as String?
-            if let type = SCNetworkInterfaceGetInterfaceType(interface) as String?, Self.physicalTypes.contains(type) {
-                physical.insert(id)
+            if let type = SCNetworkInterfaceGetInterfaceType(interface) as String? {
+                if Self.physicalTypes.contains(type) { physical.insert(id) }
+                if type == (kSCNetworkInterfaceTypeIEEE80211 as String) { wifi.insert(id) }
             }
         }
         guard let preferences = SCPreferencesCreate(nil, "BetterActivityMonitor" as CFString, nil),
               let location = SCNetworkSetCopyCurrent(preferences),
               let services = SCNetworkSetCopyServices(location) as? [SCNetworkService] else {
             Self.logger.notice("network_services_unavailable error=\(SCError(), privacy: .public)")
-            return (byInterface, byID, physical)
+            return (byInterface, byID, physical, wifi)
         }
         for service in services {
             guard let name = SCNetworkServiceGetName(service) as String? else { continue }
@@ -362,10 +397,12 @@ private final class NetworkConfiguration {
             if let interface = SCNetworkServiceGetInterface(service),
                let id = SCNetworkInterfaceGetBSDName(interface) as String? { byInterface[id] = name }
         }
-        return (byInterface, byID, physical)
+        return (byInterface, byID, physical, wifi)
     }
 
     func name(_ id: String) -> String? { names[id] }
+
+    func isWiFi(_ id: String) -> Bool { wifiInterfaces.contains(id) }
 
     func isPhysical(_ id: String) -> Bool {
         guard !InterfaceSample.isVirtualName(id) else { return false }
