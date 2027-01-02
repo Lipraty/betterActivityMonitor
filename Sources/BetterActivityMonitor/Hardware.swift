@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import IOKit
 import SystemConfiguration
+import os
 
 /// Holds I/O counter baselines and stable device metadata, not historical samples.
 final class HardwareSampler {
@@ -129,7 +130,7 @@ final class HardwareSampler {
             let sent = delta(.available(current.ifi_obytes), previous?.sent, elapsed)
             next[name] = (current.ifi_ibytes, current.ifi_obytes)
             rows.append(InterfaceSample(
-                id: name, addresses: configuration.addresses(name),
+                id: name, name: configuration.name(name), addresses: configuration.addresses(name),
                 receiveBytesPerSecond: received.rate(elapsed), sendBytesPerSecond: sent.rate(elapsed)
             ))
         }
@@ -252,11 +253,14 @@ struct DiskState {
 /// IFF_RUNNING indicates allocated resources, even on unplugged adapters. Consult
 /// configd for carrier state and addresses; only rebuild them when its keys change.
 private final class NetworkConfiguration {
-    private let patterns = ["State:/Network/Interface/[^/]+/(IPv4|IPv6|Link)"] as CFArray
+    private static let logger = Logger(subsystem: "app.betteractivitymonitor", category: "network")
+    private let patterns = ["State:/Network/Interface/[^/]+/(IPv4|IPv6|Link)",
+                            "State:/Network/Service/[^/]+/(IPv4|IPv6)"] as CFArray
     private let store = SCDynamicStoreCreate(nil, "BetterActivityMonitor" as CFString, nil, nil)
     private var watching = false
     private var inactive: Set<String> = []
     private var addressesByName: [String: [String]]?
+    private var names: [String: String] = [:]
 
     init() {
         if let store { watching = SCDynamicStoreSetNotificationKeys(store, nil, patterns) }
@@ -270,11 +274,19 @@ private final class NetworkConfiguration {
             addressesByName = nil
             return
         }
+        let services = configuredServices()
+        var names = services.byInterface
         var addresses: [String: [String]] = [:]
         for (key, values) in states {
             let components = key.split(separator: "/")
             guard components.count == 5 else { continue }
             let name = String(components[3])
+            if components[2] == "Service" {
+                if let interface = values["InterfaceName"] as? String, let service = services.byID[name] {
+                    names[interface] = service
+                }
+                continue
+            }
             if values["Active"] as? Bool == false { inactive.insert(name) }
             guard let ips = values["Addresses"] as? [String], !ips.isEmpty else { continue }
             if components[4] == "IPv4" {
@@ -284,7 +296,35 @@ private final class NetworkConfiguration {
             }
         }
         addressesByName = addresses
+        if names != self.names {
+            Self.logger.info("interface_names_changed named=\(names.count, privacy: .public) services=\(services.byID.count, privacy: .public)")
+            self.names = names
+        }
     }
+
+    private func configuredServices() -> (byInterface: [String: String], byID: [String: String]) {
+        var byInterface: [String: String] = [:]
+        var byID: [String: String] = [:]
+        for interface in SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] ?? [] {
+            guard let id = SCNetworkInterfaceGetBSDName(interface) as String? else { continue }
+            byInterface[id] = SCNetworkInterfaceGetLocalizedDisplayName(interface) as String?
+        }
+        guard let preferences = SCPreferencesCreate(nil, "BetterActivityMonitor" as CFString, nil),
+              let location = SCNetworkSetCopyCurrent(preferences),
+              let services = SCNetworkSetCopyServices(location) as? [SCNetworkService] else {
+            Self.logger.notice("network_services_unavailable error=\(SCError(), privacy: .public)")
+            return (byInterface, byID)
+        }
+        for service in services {
+            guard let name = SCNetworkServiceGetName(service) as String? else { continue }
+            if let id = SCNetworkServiceGetServiceID(service) as String? { byID[id] = name }
+            if let interface = SCNetworkServiceGetInterface(service),
+               let id = SCNetworkInterfaceGetBSDName(interface) as String? { byInterface[id] = name }
+        }
+        return (byInterface, byID)
+    }
+
+    func name(_ id: String) -> String? { names[id] }
 
     func isActive(_ name: String) -> Bool { !inactive.contains(name) }
 

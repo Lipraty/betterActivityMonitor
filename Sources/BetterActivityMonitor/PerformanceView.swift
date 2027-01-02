@@ -85,7 +85,7 @@ final class PerformanceView: NSView {
         let sample = snapshot.system
         let resource = target.resource
         let name = target.title(in: sample)
-        let title = resource == .network ? resource.title : name
+        let title = target.interfaceName(in: sample) ?? (resource == .network ? resource.title : name)
         let changedTitle = heading.stringValue != title
         let previousDetails = detailCount
         let previousRows = highlightRows

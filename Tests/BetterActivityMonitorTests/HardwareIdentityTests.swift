@@ -89,3 +89,21 @@ func coreGridFitsEveryTier(counts: [Int]) {
     for y in [0.1, 0.35, 0.6, 0.8, 0.95] { #expect(try menuOwner(0.6, y) is PerformanceView) }
     #expect(try menuOwner(0.08, 0.5) == nil)
 }
+
+@Test @MainActor func interfacesShowTheirServiceNameBeforeTheDeviceName() {
+    let unavailable = Metric<Double>.unavailable(.temporarilyUnavailable)
+    let live = SystemSampler().sample(elapsed: nil)
+    func title(_ id: String, _ name: String?) -> String {
+        let interface = InterfaceSample(id: id, name: name, addresses: .unavailable(.notApplicable),
+                                        receiveBytesPerSecond: unavailable, sendBytesPerSecond: unavailable)
+        let sample = SystemSample(cpu: live.cpu, memory: live.memory, disks: [], interfaces: [interface], gpu: live.gpu,
+                                  diskReadBytesPerSecond: unavailable, diskWriteBytesPerSecond: unavailable,
+                                  networkReceiveBytesPerSecond: unavailable, networkSendBytesPerSecond: unavailable)
+        return ResourceTarget.network(id).title(in: sample)
+    }
+    #expect(title("en0", "Wi-Fi") == "Wi-Fi (en0)")
+    #expect(title("en3", "Ethernet Adapter (en3)") == "Ethernet Adapter (en3)")
+    #expect(title("utun4", "Office VPN") == "Office VPN (utun4)")
+    #expect(title("utun5", nil) == tr("Tunnel", "隧道") + " (utun5)")
+    #expect(title("anpi0", nil) == Resource.network.title + " (anpi0)")
+}

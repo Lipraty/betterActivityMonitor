@@ -70,6 +70,7 @@ struct DiskSample: Identifiable, Sendable {
 
 struct InterfaceSample: Identifiable, Sendable {
     let id: String
+    let name: String?
     let addresses: Metric<[String]>
     let receiveBytesPerSecond: Metric<Double>
     let sendBytesPerSecond: Metric<Double>

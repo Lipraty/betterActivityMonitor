@@ -20,8 +20,26 @@ enum ResourceTarget: Equatable {
         if let diskID, let index = sample.disks.firstIndex(where: { $0.id == diskID }) {
             return resource.title + " \(index)"
         }
-        if let interfaceID { return "\(resource.title) (\(interfaceID))" }
+        if let interfaceID {
+            let name = interfaceName(in: sample) ?? resource.title
+            return name.contains(interfaceID) ? name : "\(name) (\(interfaceID))"
+        }
         return resource.title
+    }
+
+    @MainActor func interfaceName(in sample: SystemSample) -> String? {
+        guard let interfaceID else { return nil }
+        if let name = sample.interfaces.first(where: { $0.id == interfaceID })?.name { return name }
+        return switch interfaceID.prefix(while: { !$0.isNumber }) {
+        case "utun", "ipsec", "ppp": tr("Tunnel", "隧道")
+        case "awdl": "AirDrop"
+        case "llw": tr("Low-Latency Wi-Fi", "低延迟 Wi-Fi")
+        case "nan": tr("Wi-Fi Aware", "Wi-Fi 感知")
+        case "ap": tr("Wi-Fi Hotspot", "Wi-Fi 热点")
+        case "bridge": tr("Virtual Bridge", "虚拟网桥")
+        case "vmenet": tr("Virtual Machine", "虚拟机")
+        default: nil
+        }
     }
 
     func reading(_ sample: SystemSample) -> Metric<Double> {
