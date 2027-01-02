@@ -224,7 +224,7 @@ struct InterfaceSample: Identifiable, Sendable {
 
         let resolvedModel: String?
         if let vendorName, let chip {
-            resolvedModel = "\(vendorName) \(chip)"
+            resolvedModel = vendorName == "Apple" ? "\(vendorName) \(chip) Wireless" : "\(vendorName) \(chip)"
         } else if let chip {
             resolvedModel = chip
         } else if let vendorName {

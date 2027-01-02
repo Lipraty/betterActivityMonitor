@@ -35,11 +35,23 @@ final class PerformanceView: NSView {
         heading.frame = CGRect(x: x, y: 11, width: nameWidth, height: 35)
         model.frame = CGRect(x: x + nameWidth + 16, y: 23, width: max(0, width - nameWidth - 16), height: 21)
 
+        let resource = primary.chart.resource
+        let gap: CGFloat = width < 560 ? 16 : (resource == .network ? 24 : 34)
+        let leftWidth: CGFloat = switch resource {
+        case .network: min(248, floor(width * 0.36))
+        case .cpu: min(290, floor(width * 0.48))
+        case .memory: min(356, floor(width * 0.53))
+        default: min(330, floor(width * 0.48))
+        }
+        let rightWidth = max(0, width - leftWidth - gap)
+        let detailColumns = (resource == .network && detailCount > 8 && rightWidth >= 400) ? 2 : 1
+        let detailRows = (detailCount + detailColumns - 1) / detailColumns
+
         // Keep the hardware rows on a common baseline. Only the plot stretches vertically.
         let compact = bounds.height < 530
         let rowStep: CGFloat = compact ? 47 : 54
         let detailStep: CGFloat = compact ? 19 : 21
-        let statsHeight = max(CGFloat(highlightRows) * rowStep - 8, CGFloat(detailCount) * detailStep)
+        let statsHeight = max(CGFloat(highlightRows) * rowStep - 8, CGFloat(detailRows) * detailStep)
         let statsY = bounds.height - statsHeight - (compact ? 12 : 18)
         var bottom = statsY - (compact ? 8 : 14)
         if !composition.isHidden {
@@ -55,14 +67,6 @@ final class PerformanceView: NSView {
         }
         primary.frame = CGRect(x: x, y: 51, width: width, height: max(1, bottom - 51))
 
-        let resource = primary.chart.resource
-        let gap: CGFloat = width < 560 ? 16 : 34
-        let leftWidth: CGFloat = switch resource {
-        case .network: min(290, floor(width * 0.45))
-        case .cpu: min(290, floor(width * 0.48))
-        case .memory: min(356, floor(width * 0.53))
-        default: min(330, floor(width * 0.48))
-        }
         let columns = resource == .cpu ? 3 : 2
         let step = floor(resource == .memory ? leftWidth * 0.65 : leftWidth / CGFloat(columns))
         for (index, fact) in highlights.enumerated() where !fact.isHidden {
@@ -72,12 +76,33 @@ final class PerformanceView: NSView {
             fact.frame = CGRect(x: x + offset, y: statsY + CGFloat(index / columns) * rowStep,
                                 width: max(0, paired ? step - 5 : leftWidth - offset), height: 46)
         }
-        let rightWidth = max(0, width - leftWidth - gap)
-        let keyWidth = details.prefix(detailCount).reduce(CGFloat.zero) { max($0, $1.titleWidth) }
-        for (index, fact) in details.prefix(detailCount).enumerated() {
-            fact.keyWidth = min(keyWidth + 15, floor(rightWidth * 0.55))
-            fact.frame = CGRect(x: x + leftWidth + gap, y: statsY + CGFloat(index) * detailStep,
-                                width: rightWidth, height: detailStep)
+        let detailX = x + leftWidth + gap
+        if detailColumns == 2 {
+            let colGap: CGFloat = 14
+            let leftCount = detailRows
+            let leftColWidth = floor((rightWidth - colGap) / 2)
+            let rightColWidth = max(0, rightWidth - leftColWidth - colGap)
+            let keyWidth0 = details.prefix(leftCount).reduce(CGFloat.zero) { max($0, $1.titleWidth) }
+            let keyWidth1 = details[leftCount..<detailCount].reduce(CGFloat.zero) { max($0, $1.titleWidth) }
+            for index in 0..<leftCount {
+                let fact = details[index]
+                fact.keyWidth = min(keyWidth0 + 12, floor(leftColWidth * 0.45))
+                fact.frame = CGRect(x: detailX, y: statsY + CGFloat(index) * detailStep,
+                                    width: leftColWidth, height: detailStep)
+            }
+            for index in leftCount..<detailCount {
+                let fact = details[index]
+                fact.keyWidth = min(keyWidth1 + 12, floor(rightColWidth * 0.45))
+                fact.frame = CGRect(x: detailX + leftColWidth + colGap, y: statsY + CGFloat(index - leftCount) * detailStep,
+                                    width: rightColWidth, height: detailStep)
+            }
+        } else {
+            let keyWidth = details.prefix(detailCount).reduce(CGFloat.zero) { max($0, $1.titleWidth) }
+            for (index, fact) in details.prefix(detailCount).enumerated() {
+                fact.keyWidth = min(keyWidth + 15, floor(rightWidth * 0.55))
+                fact.frame = CGRect(x: detailX, y: statsY + CGFloat(index) * detailStep,
+                                    width: rightWidth, height: detailStep)
+            }
         }
     }
 
@@ -229,16 +254,26 @@ final class PerformanceView: NSView {
             }
             if let adapter {
                 let isWiFi = adapter.isWiFi || adapter.wifi != nil
-                if isWiFi { temperatureKey(4, sample.wifiTemperature) }
-                if let link = InterfaceSample.linkDescription(
-                    speedBps: adapter.linkSpeedBitsPerSecond, mediaSubType: adapter.mediaSubType,
+                if isWiFi {
+                    temperatureKey(4, sample.wifiTemperature)
+                    if let tx = adapter.wifi?.transmitRate, tx > 0 {
+                        key(5, tr("Tx rate", "传输速率"), .available(tx)) { String(format: "%.0f Mbps", $0) }
+                    }
+                } else if let speed = adapter.linkSpeedBitsPerSecond, speed > 0 {
+                    let linkHint = InterfaceSample.linkDescription(
+                        speedBps: speed, mediaSubType: adapter.mediaSubType,
+                        mediaOptions: adapter.mediaOptions, chinese: Preferences.shared.chinese
+                    )
+                    key(4, tr("Link speed", "链路速率"), .available(speed), InterfaceSample.formatLinkSpeed, hint: linkHint)
+                }
+                if !isWiFi, let media = InterfaceSample.linkDescription(
+                    speedBps: nil, mediaSubType: adapter.mediaSubType,
                     mediaOptions: adapter.mediaOptions, chinese: Preferences.shared.chinese
                 ) {
-                    detail(tr("Link speed", "链路速率"), .available(link)) { $0 }
+                    detail(tr("Link mode", "连接模式"), .available(media)) { $0 }
                 }
                 if let wifi = adapter.wifi {
                     if let mode = wifi.phyMode { detail(tr("PHY mode", "PHY 模式"), .available(mode)) { $0 } }
-                    if wifi.transmitRate > 0 { detail(tr("Tx rate", "传输速率"), .available(wifi.transmitRate)) { String(format: "%.0f Mbps", $0) } }
                     if let channel = wifi.channel { detail(tr("Channel", "信道"), .available(channel)) { $0 } }
                     if wifi.signal < 0 {
                         let signalGrade = wifi.signalQuality
@@ -281,11 +316,15 @@ final class PerformanceView: NSView {
                     detail(tr("Errors / Drops", "错误 / 丢包"), .available("\(rxErr + txErr) / \(drops)"),
                            hint: errorHint, badge: issue) { $0 }
                 }
-                if let gateway = adapter.gateway {
-                    detail(tr("Gateway", "网关"), .available(gateway)) { $0 }
-                }
-                if !adapter.dnsServers.isEmpty {
-                    detail("DNS", .available(adapter.dnsServers.joined(separator: ", "))) { $0 }
+                if let gateway = adapter.gateway, adapter.dnsServers == [gateway] {
+                    detail(tr("Gateway / DNS", "网关 / DNS"), .available(gateway)) { $0 }
+                } else {
+                    if let gateway = adapter.gateway {
+                        detail(tr("Gateway", "网关"), .available(gateway)) { $0 }
+                    }
+                    if !adapter.dnsServers.isEmpty {
+                        detail("DNS", .available(adapter.dnsServers.joined(separator: ", "))) { $0 }
+                    }
                 }
                 if let mac = adapter.macAddress {
                     detail(tr("MAC address", "MAC 地址"), .available(mac)) { $0 }

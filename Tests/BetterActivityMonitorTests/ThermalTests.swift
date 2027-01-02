@@ -226,17 +226,21 @@ struct ThermalTests {
         #expect(visibleLabels().contains("39.0 °C"))
 
         view.update(snapshot, target: .network("en1"))
+        view.layoutSubtreeIfNeeded()
         let wifiLabels = visibleLabels()
         #expect(wifiLabels.contains("46.6 °C"))
+        #expect(wifiLabels.contains("1921 Mbps"))
         #expect(wifiLabels.contains("-32 / -97 dBm · " + tr("Excellent", "极佳")))
         #expect(wifiLabels.contains("65 dB · " + tr("Excellent", "极佳")))
         #expect(wifiLabels.contains("20 mW"))
         #expect(wifiLabels.contains("2.0 GiB"))
 
         view.update(snapshot, target: .network("en0"))
+        view.layoutSubtreeIfNeeded()
         let ethLabels = visibleLabels()
         #expect(!ethLabels.contains("46.6 °C"))
         #expect(ethLabels.contains("Realtek 8127 (10 GbE) · en0"))
+        #expect(ethLabels.contains("10 Gbps"))
         #expect(ethLabels.contains("9000"))
         #expect(ethLabels.contains("192.168.1.1"))
         #expect(ethLabels.contains("11:22:33:44:55:66"))
@@ -277,7 +281,7 @@ struct ThermalTests {
             wifiHardwareVersion: "chip id: 0x11 api 1.2 firmware [Rev 93.1.7 PrxB1 dF=0] phy [30.1.151.0], core80211 [345.1.8 N1_b ]",
             pciVendorID: 0x106B, pciDeviceID: 0x1902, pciName: "pci106b,1902"
         )
-        #expect(appleN1.model == "Apple N1")
+        #expect(appleN1.model == "Apple N1 Wireless")
         #expect(appleN1.detail?.contains("pci106b,1902") == true)
 
         let broadcom = InterfaceSample.resolveHardwareIdentity(
