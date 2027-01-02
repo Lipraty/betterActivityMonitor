@@ -21,6 +21,28 @@ private final class MonitorHeader: NSTableHeaderView {
     }
     required init?(coder: NSCoder) { nil }
 
+    // A tall two-line header otherwise starts a large graphics pool for a small strip of text.
+    override var wantsUpdateLayer: Bool { summary }
+
+    override func updateLayer() {
+        guard let layer, !bounds.isEmpty else { return }
+        let scale = window?.backingScaleFactor ?? layer.contentsScale
+        guard let context = CGContext(data: nil, width: Int(ceil(bounds.width * scale)),
+                                      height: Int(ceil(bounds.height * scale)), bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return }
+        context.scaleBy(x: scale, y: scale)
+        if isFlipped {
+            context.translateBy(x: 0, y: bounds.height)
+            context.scaleBy(x: 1, y: -1)
+        }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: isFlipped)
+        super.draw(bounds)
+        NSGraphicsContext.restoreGraphicsState()
+        layer.contents = context.makeImage()
+    }
+
     func update(_ text: String, column: NSTableColumn, index: Int) {
         guard totals[column.identifier] != text else { return }
         totals[column.identifier] = text
@@ -83,41 +105,131 @@ private final class MonitorHeaderCell: NSTableHeaderCell {
     }
 }
 
-/// Keep AppKit's interactive name column. Lay out read-only values together so the
-/// table doesn't create a separate constraint solver for every field.
-private final class ActivityRow: NSTableRowView {
-    weak var table: NSTableView?
-    private(set) var cells: [NSUserInterfaceItemIdentifier: MonitorCell] = [:]
+private extension Page {
+    var interactiveNames: Bool { self == .processes || self == .users || self == .startup }
+}
 
-    func prepare(in list: NSTableView) {
+/// Draw the read-only columns in a single pass. Keep the interactive name cell native.
+private final class ActivityRow: NSTableRowView, NSViewToolTipOwner {
+    // Dense rows have no heat map. Keep their backing store just tall enough for the text,
+    // and let AppKit draw the alternating background and selection across the full row.
+    private final class TextBand: NSView {
+        override var isFlipped: Bool { true }
+        override func draw(_ dirtyRect: NSRect) {
+            (superview as? ActivityRow)?.drawValues(in: self)
+        }
+    }
+
+    private var band: TextBand?
+    private var canvas: NSView { band ?? self }
+    private weak var table: NSTableView?
+    private var icon: RowIcon?
+    private var cells: [NSUserInterfaceItemIdentifier: TableValue] = [:]
+
+    func prepare(in list: NSTableView, page: Page) {
         table = list
+        if page == .details || page == .services, band == nil {
+            let text = TextBand()
+            text.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(text)
+            band = text
+        }
+        if page == .details || page == .history, icon == nil {
+            let image = RowIcon()
+            image.translatesAutoresizingMaskIntoConstraints = false
+            icon = image
+            addSubview(image)
+        }
         let columns = list.tableColumns
         for (id, cell) in cells where !columns.contains(where: { $0.identifier == id }) {
-            cell.removeFromSuperview()
+            cell.view?.removeFromSuperview()
             cells.removeValue(forKey: id)
         }
         for column in columns {
             let id = column.identifier
-            guard let field = Column(rawValue: id.rawValue), field != .name else { continue }
-            let cell = cells[id] ?? MonitorCell(field)
-            if cell.superview == nil {
-                cell.translatesAutoresizingMaskIntoConstraints = false
-                addSubview(cell)
-                cells[id] = cell
-            }
-            cell.setAccessibilityLabel(column.title)
+            guard let field = Column(rawValue: id.rawValue), !page.interactiveNames || field != .name else { continue }
+            if cells[id] == nil { cells[id] = TableValue(field) }
+            cells[id]?.view?.setAccessibilityLabel(column.title)
         }
         needsLayout = true
+    }
+
+    func update(_ row: TableRow, page: Page, totalMemory: Metric<UInt64>, diskTotal: Double) {
+        icon?.update(row)
+        for cell in cells.values {
+            let hadHint = cell.hint != nil
+            if cell.configure(row, page: page, totalMemory: totalMemory, diskTotal: diskTotal) {
+                canvas.setNeedsDisplay(cell.frame)
+            }
+            if hadHint != (cell.hint != nil) { needsLayout = true }
+        }
     }
 
     override func layout() {
         super.layout()
         guard let table else { return }
+        if let band {
+            let inset = max(0, floor((bounds.height - 17) / 2))
+            let rect = bounds.insetBy(dx: 0, dy: inset)
+            if band.frame != rect {
+                band.frame = rect
+                band.bounds = rect
+                band.needsDisplay = true
+            }
+        }
+        removeAllToolTips()
         for (index, column) in table.tableColumns.enumerated() {
             guard let cell = cells[column.identifier] else { continue }
             let x = convert(table.rect(ofColumn: index), from: table).minX
-            cell.frame = NSRect(x: x, y: 0, width: column.width, height: bounds.height)
+            let frame = NSRect(x: x, y: 0, width: column.width, height: bounds.height)
+            if let icon, cell.column == .name {
+                let size: CGFloat = bounds.height <= 21 ? 14 : 17
+                icon.frame = NSRect(x: x + 2, y: round(bounds.midY - size / 2), width: size, height: size)
+            }
+            if frame != cell.frame {
+                cell.frame = frame
+                cell.view?.frame = frame
+                canvas.needsDisplay = true
+            }
+            if cell.hint != nil { addToolTip(frame, owner: self, userData: nil) }
         }
+    }
+
+    func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint, userData data: UnsafeMutableRawPointer?) -> String {
+        cells.values.first { $0.frame.contains(point) }?.hint ?? ""
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        if band == nil { drawValues(in: self) }
+    }
+
+    private func drawValues(in view: NSView) {
+        for cell in cells.values where view.needsToDraw(cell.frame) { cell.draw(in: self, icon: icon != nil) }
+    }
+
+    override var isSelected: Bool { didSet { if oldValue != isSelected { canvas.needsDisplay = true } } }
+    override var isEmphasized: Bool { didSet { if oldValue != isEmphasized { canvas.needsDisplay = true } } }
+
+    func valueView(for column: NSTableColumn) -> NSView? {
+        guard let cell = cells[column.identifier] else { return nil }
+        if let view = cell.view { return view }
+        // Only materialize a view if AppKit or an accessibility client asks for this column.
+        let view = NSView(frame: cell.frame)
+        view.translatesAutoresizingMaskIntoConstraints = false
+        view.setAccessibilityElement(true)
+        view.setAccessibilityRole(.staticText)
+        view.setAccessibilityLabel(column.title)
+        view.setAccessibilityValue(cell.string)
+        view.toolTip = cell.hint
+        addSubview(view)
+        cell.view = view
+        return view
+    }
+
+    override func accessibilityChildren() -> [Any]? {
+        for column in table?.tableColumns ?? [] { _ = valueView(for: column) }
+        return super.accessibilityChildren()
     }
 }
 
@@ -129,7 +241,7 @@ private final class ActivityList: NSTableView {
         if let view = super.view(atColumn: column, row: row, makeIfNecessary: make) { return view }
         guard tableColumns.indices.contains(column),
               let view = rowView(atRow: row, makeIfNecessary: make) as? ActivityRow else { return nil }
-        return view.cells[tableColumns[column].identifier]
+        return view.valueView(for: tableColumns[column])
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
@@ -213,15 +325,21 @@ final class ActivityTable: NSView, NSTableViewDataSource, NSTableViewDelegate {
     }
     required init?(coder: NSCoder) { nil }
 
+    // Keep reusable row views and their geometry, but release the source arrays when hidden.
+    func releaseSource() {
+        snapshot = nil
+        records = []
+    }
+
     func configure(_ page: Page) {
         updating = true
         defer { updating = false }
         projection = TableProjection()
-        records = []
-        snapshot = nil
+        releaseSource()
         list.deselectAll(nil)
         // The sticky header covers the first row at document origin zero.
-        list.scroll(NSPoint(x: 0, y: -scroll.contentView.contentInsets.top))
+        let top = NSPoint(x: 0, y: -scroll.contentView.contentInsets.top)
+        if scroll.contentView.bounds.origin != top { list.scroll(top) }
         empty.show(tr("Loading…", "正在载入…"))
         empty.isHidden = false
         // Keep materialized cells for the next projection, but never expose old rows while loading.
@@ -382,7 +500,9 @@ final class ActivityTable: NSView, NSTableViewDataSource, NSTableViewDelegate {
         if empty.isHidden == rows.isEmpty { empty.isHidden = !rows.isEmpty }
         if scroll.isHidden {
             scroll.isHidden = false
-            if !rows.isEmpty { list.scrollRowToVisible(0) }
+            if !rows.isEmpty, list.visibleRect.minY + scroll.contentView.contentInsets.top > list.rect(ofRow: 0).minY {
+                list.scrollRowToVisible(0)
+            }
         }
         if rows.isEmpty {
             empty.show(!search.isEmpty ? tr("No matching results", "没有匹配的结果") :
@@ -416,7 +536,7 @@ final class ActivityTable: NSView, NSTableViewDataSource, NSTableViewDelegate {
 
     func tableView(_ tableView: NSTableView, didAdd rowView: NSTableRowView, forRow row: Int) {
         guard let view = rowView as? ActivityRow, rows.indices.contains(row) else { return }
-        view.prepare(in: tableView)
+        view.prepare(in: tableView, page: page)
         populate(view, with: rows[row])
     }
 
@@ -429,20 +549,19 @@ final class ActivityTable: NSView, NSTableViewDataSource, NSTableViewDelegate {
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard let identifier = tableColumn?.identifier, identifier.rawValue == Column.name.rawValue,
+        guard page.interactiveNames,
+              let identifier = tableColumn?.identifier, identifier.rawValue == Column.name.rawValue,
               rows.indices.contains(row) else { return nil }
-        return tableView.makeView(withIdentifier: identifier, owner: nil) as? MonitorCell ?? MonitorCell(.name)
+        return tableView.makeView(withIdentifier: identifier, owner: nil) as? MonitorCell ?? MonitorCell(frame: .zero)
     }
 
     private func populate(_ view: ActivityRow, with row: TableRow) {
         let memory = snapshot?.system.memory.totalBytes ?? .unavailable(.temporarilyUnavailable)
-        for cell in view.cells.values {
-            cell.configure(row, page: page, expanded: false, indent: outline, totalMemory: memory, diskTotal: diskTotal)
-        }
+        view.update(row, page: page, totalMemory: memory, diskTotal: diskTotal)
+        guard page.interactiveNames else { return }
         let name = list.column(withIdentifier: .init(Column.name.rawValue))
         guard name >= 0, let cell = view.view(atColumn: name) as? MonitorCell else { return }
-        cell.configure(row, page: page, expanded: row.expandable && projection.expanded(row.id), indent: outline,
-                       totalMemory: memory, diskTotal: diskTotal)
+        cell.configure(row, page: page, expanded: row.expandable && projection.expanded(row.id), indent: outline)
         if row.expandable {
             cell.onToggle = { [weak self, id = row.id] in self?.toggle(id) }
         } else { cell.onToggle = nil }

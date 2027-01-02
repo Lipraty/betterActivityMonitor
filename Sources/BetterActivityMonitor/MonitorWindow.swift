@@ -23,6 +23,7 @@ final class MonitorWindow: NSWindowController, NSWindowDelegate {
     private(set) var restrictedDaemons = 0
     let searchItem = NSSearchToolbarItem(itemIdentifier: .init("Search"))
     let moreMenu = NSMenu()
+    var pageButtons: [Selector: NSButton] = [:]
     var commandItems: [Selector: NSToolbarItem] = [:]
     var menuTracking = false
     var tableFrozen: Bool { (controlDown || menuTracking) && page.processList }
@@ -146,6 +147,10 @@ final class MonitorWindow: NSWindowController, NSWindowDelegate {
         jobLoad = nil
         serviceError = nil
         restrictedDaemons = 0
+        if latest != nil, page == .history || page == .users || page == .details {
+            if preferences.speed != .paused { requestSample() }
+            else if page == .history { showPausedHistory() }
+        }
         if page == .settings {
             let settings = SettingsView()
             settings.didChange = { [weak self] in self?.settingsChanged($0) }
@@ -161,10 +166,6 @@ final class MonitorWindow: NSWindowController, NSWindowDelegate {
         }
         configureToolbar()
         if page == .startup || page == .services { loadJobs() }
-        if latest != nil, page == .history || page == .users || page == .details {
-            if preferences.speed != .paused { requestSample() }
-            else if page == .history { showPausedHistory() }
-        }
         updateActions()
     }
 
@@ -224,7 +225,8 @@ final class MonitorWindow: NSWindowController, NSWindowDelegate {
         let interval = schedule?.timeInterval ?? preferences.speed.interval ?? 1
         let baseline = reset || preferences.speed == .paused
         reset = false
-        Task {
+        // Send the request to the monitor actor before the main thread lays out the new page.
+        Task.immediate {
             do {
                 let result = try await monitor.sample(page: requested, interval: interval, reset: baseline)
                 guard !closing else { return }
@@ -288,7 +290,7 @@ final class MonitorWindow: NSWindowController, NSWindowDelegate {
         guard jobLoad == nil, !closing else { return }
         let startup = page == .startup
         lastJobRefresh = monotonicSeconds()
-        jobLoad = Task(priority: .utility) { [weak self] in
+        jobLoad = Task.immediate(priority: .utility) { [weak self] in
             guard !Task.isCancelled else { return }
             let result = await Self.jobRows(startup: startup)
             guard let self, !Task.isCancelled else { return }

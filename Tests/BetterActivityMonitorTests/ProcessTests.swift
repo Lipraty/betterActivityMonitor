@@ -140,6 +140,61 @@ import Testing
     #expect(after.toolTip == nil)
 }
 
+@Test @MainActor func serviceRowsDrawNewValuesBeforeAccessibilityRequests() throws {
+    _ = NSApplication.shared
+    let pane = DetailPane()
+    let window = NSWindow(contentViewController: pane)
+    window.setContentSize(NSSize(width: 960, height: 400))
+    pane.present(.services)
+    let scroll = try #require(pane.table.subviews.compactMap { $0 as? NSScrollView }.first)
+    let list = try #require(scroll.documentView as? NSTableView)
+    let index = list.column(withIdentifier: .init(Column.pid.rawValue))
+
+    func render(_ pid: Int32) throws -> Data {
+        let job = LaunchdJob(label: "example.agent", domain: .system, pid: .available(pid),
+                             lastExit: .unavailable(.notApplicable), state: .running, source: nil,
+                             program: nil, plistURL: nil, canStart: false)
+        pane.table.update(records: [.service(job)])
+        window.contentView?.superview?.layoutSubtreeIfNeeded()
+        let rect = list.frameOfCell(atColumn: index, row: 0)
+        let image = try #require(list.bitmapImageRepForCachingDisplay(in: rect))
+        list.cacheDisplay(in: rect, to: image)
+        return try #require(image.representation(using: .png, properties: [:]))
+    }
+
+    let first = try render(1)
+    let second = try render(8822)
+    #expect(first != second)
+    let row = try #require(list.rowView(atRow: 0, makeIfNecessary: false))
+    let values = try #require(row.accessibilityChildren()).compactMap { ($0 as? NSView)?.accessibilityValue() as? String }
+    #expect(values.contains("example.agent"))
+    #expect(values.contains("8822"))
+    let pid = try #require(list.view(atColumn: index, row: 0, makeIfNecessary: false))
+    _ = try render(345)
+    #expect(pid.accessibilityValue() as? String == "345")
+}
+
+@Test @MainActor func pageActionsTrackTheVisiblePageAndOverflowMenu() throws {
+    _ = NSApplication.shared
+    let controller = MonitorWindow(saveFrame: false)
+    let window = try #require(controller.window)
+    window.setContentSize(NSSize(width: 980, height: 740))
+    for (page, count) in [(Page.processes, 1), (.performance, 0), (.startup, 2), (.users, 1), (.services, 3), (.details, 1)] {
+        controller.navigate(to: page)
+        window.contentView?.superview?.layoutSubtreeIfNeeded()
+        let group = try #require(window.toolbar?.items.first { $0.itemIdentifier.rawValue == "PageCommands" })
+        let stack = try #require(group.view as? NSStackView)
+        let buttons = stack.arrangedSubviews.compactMap { $0 as? NSButton }.filter { !$0.isHidden }
+        let menu = try #require(group.menuFormRepresentation?.submenu).items.filter { !$0.isHidden }
+        #expect(group.isHidden == (count == 0))
+        #expect(buttons.count == count)
+        #expect(buttons.allSatisfy { $0.isEnabled == (page == .users) })
+        #expect(buttons.map(\.action) == menu.map(\.action))
+        #expect(buttons.map(\.isEnabled) == menu.map(\.isEnabled))
+        if count > 0 { #expect(stack.frame.width < CGFloat(count + 1) * 32) }
+    }
+}
+
 @Test func rejectsReusedPIDBeforeControllingOwnedChild() throws {
     let child = Process()
     child.executableURL = URL(fileURLWithPath: "/bin/sleep")

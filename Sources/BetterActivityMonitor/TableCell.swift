@@ -9,44 +9,77 @@ private actor IconLoader {
     }
 }
 
-final class MonitorCell: NSTableCellView {
+final class RowIcon: NSImageView {
     private static let icons: NSCache<NSString, NSImage> = {
         let cache = NSCache<NSString, NSImage>()
         cache.countLimit = 128
         return cache
     }()
-    private lazy var value = NSTextFieldCell(textCell: "")
-    private var arrow: NSButton?
-    private var count: NSTextField?
-    private var icon: NSImageView?
     private var iconPath: String?
     private var iconSymbol: String?
+
+    func update(_ row: TableRow) {
+        var symbol: String?
+        var path: String?
+        switch row {
+        case .section, .service: break
+        case .process(let item, _):
+            symbol = item.metadata.tier == .system ? "gearshape" : "app.dashed"
+            path = item.metadata.bundle
+        case .group(let group):
+            if case .user = group.id { symbol = "person.crop.circle" }
+            else {
+                path = group.children.first?.metadata.bundle
+                symbol = path == nil ? "square.stack" : "app"
+            }
+        case .history(let item):
+            symbol = "app"
+            if item.isApp { path = item.path }
+        case .startup(let app):
+            symbol = "power"
+            path = app.bundle?.path
+        }
+        if isHidden != (symbol == nil) { isHidden = symbol == nil }
+        guard !isHidden, path != iconPath || symbol != iconSymbol || image == nil else { return }
+        imageScaling = .scaleProportionallyUpOrDown
+        contentTintColor = .secondaryLabelColor
+        iconSymbol = symbol
+        iconPath = path
+        if let path, let cached = Self.icons.object(forKey: path as NSString) {
+            image = cached
+            return
+        }
+        image = symbol.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) }
+        guard let path else { return }
+        Task { [weak self] in
+            guard let cgImage = await IconLoader.shared.image(for: path) else { return }
+            let image = NSImage(cgImage: cgImage, size: NSSize(width: 16, height: 16))
+            Self.icons.setObject(image, forKey: path as NSString)
+            if self?.iconPath == path { self?.image = image }
+        }
+    }
+}
+
+final class MonitorCell: NSTableCellView {
+    private var arrow: NSButton?
+    private var count: NSTextField?
+    private let icon = RowIcon()
     private var inset: CGFloat = 0
-    private var heat = 0
-    private let column: Column
     private var displayedID: RowID?
     private var displayedPage: Page?
     private var kind = TableRow.Kind.item
     private var compact = false
-    private var dense: Bool { displayedPage == .details || displayedPage == .services }
     private var nameState: (expanded: Bool, count: Int, indent: Bool)?
     var onToggle: (() -> Void)?
 
-    init(_ column: Column) {
-        self.column = column
-        super.init(frame: .zero)
-        identifier = .init(column.rawValue)
-        if column == .name {
-            let label = NSTextField.label()
-            textField = label
-            addSubview(label)
-        } else {
-            value.alignment = column.numeric ? .right : .left
-            value.lineBreakMode = column == .path ? .byTruncatingMiddle : .byTruncatingTail
-            value.usesSingleLineMode = true
-            setAccessibilityElement(true)
-            setAccessibilityRole(.staticText)
-        }
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        identifier = .init(Column.name.rawValue)
+        let label = NSTextField.label()
+        textField = label
+        addSubview(label)
+        imageView = icon
+        addSubview(icon)
     }
     required init?(coder: NSCoder) { nil }
 
@@ -60,14 +93,14 @@ final class MonitorCell: NSTableCellView {
     override func layout() {
         super.layout()
         guard let label = textField else { return }
-        var text = Self.textFrame(in: bounds, name: true, dense: dense)
+        var text = Self.textFrame(in: bounds, name: true, dense: false)
         var x = text.minX + inset
         if let arrow, !arrow.isHidden && kind != .section {
             arrow.frame = CGRect(x: x, y: round(bounds.midY - 8), width: 16, height: 16)
             x += 18
         }
-        if let icon, !icon.isHidden {
-            let size: CGFloat = dense ? 14 : 17
+        if !icon.isHidden {
+            let size: CGFloat = 17
             icon.frame = CGRect(x: x, y: round(bounds.midY - size / 2), width: size, height: size)
             x += size + 6
         }
@@ -88,70 +121,6 @@ final class MonitorCell: NSTableCellView {
         label.frame = text
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        if heat > 0 && backgroundStyle != .emphasized {
-            let accent = Preferences.shared[.heatmap] == 1 ? NSColor.systemOrange : NSColor.controlAccentColor
-            // A contiguous column tint conveys relative load; individual rounded cells look tappable.
-            accent.withAlphaComponent(0.065 + CGFloat(heat - 1) * 0.077).setFill()
-            bounds.fill()
-            NSColor.separatorColor.withAlphaComponent(0.075).setFill()
-            NSRect(x: 0, y: 0, width: 1 / (window?.backingScaleFactor ?? 1), height: bounds.height).fill()
-        }
-        super.draw(dirtyRect)
-        if column != .name {
-            value.backgroundStyle = backgroundStyle
-            // Match the text inset of the name column's unbordered NSTextField.
-            let rect = Self.textFrame(in: bounds, name: false, dense: dense)
-            value.drawInterior(withFrame: rect.offsetBy(dx: 0, dy: 2), in: self)
-        }
-    }
-
-    override var backgroundStyle: NSView.BackgroundStyle {
-        didSet { if oldValue != backgroundStyle { needsDisplay = true } }
-    }
-
-    override func accessibilityHelp() -> String? { toolTip ?? super.accessibilityHelp() }
-
-    private func show(_ text: String, hint: String? = nil) {
-        if value.stringValue != text {
-            value.stringValue = text
-            setAccessibilityValue(text)
-            needsDisplay = true
-        }
-        if toolTip != hint { toolTip = hint }
-    }
-
-    private func show<T>(_ metric: Metric<T>, _ format: (T) -> String) {
-        show(metric.value.map(format) ?? "—", hint: metric.availability.explanation)
-    }
-
-    private func setIcon(symbol: String?, path: String?) {
-        if icon == nil && (path != nil || symbol != nil) {
-            let image = NSImageView()
-            image.imageScaling = .scaleProportionallyUpOrDown
-            image.contentTintColor = .secondaryLabelColor
-            self.icon = image
-            imageView = image
-            addSubview(image)
-        }
-        guard let icon, path != iconPath || symbol != iconSymbol || icon.image == nil else { return }
-        iconSymbol = symbol
-        iconPath = path
-        icon.isHidden = symbol == nil && path == nil
-        if let path, let cached = Self.icons.object(forKey: path as NSString) {
-            icon.image = cached
-            return
-        }
-        icon.image = symbol.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) }
-        guard let path else { return }
-        Task { [weak self] in
-            guard let cgImage = await IconLoader.shared.image(for: path) else { return }
-            let image = NSImage(cgImage: cgImage, size: NSSize(width: 16, height: 16))
-            Self.icons.setObject(image, forKey: path as NSString)
-            if self?.iconPath == path { self?.icon?.image = image }
-        }
-    }
-
     private func configureName(_ row: TableRow, expanded: Bool, indent: Bool) {
         if row.expandable && arrow == nil {
             let button = NSButton(frame: .zero)
@@ -168,8 +137,6 @@ final class MonitorCell: NSTableCellView {
         arrow?.state = expanded ? .on : .off
         inset = indent && !row.expandable ? 18 : 0
         let title = row.name
-        var symbol: String?
-        var iconPath: String?
         if count == nil && (row.expandable || displayedPage == .startup) {
             let field = NSTextField.label(size: 12, color: .secondaryLabelColor, numeric: true)
             count = field
@@ -179,66 +146,84 @@ final class MonitorCell: NSTableCellView {
         switch row {
         case .section(_, let total):
             count?.show(String(total), hint: tr("Processes in this section", "此分组的进程数"))
-        case .process(let item, let child):
+        case .process(_, let child):
             if child && indent { inset = 36 }
-            symbol = item.metadata.tier == .system ? "gearshape" : "app.dashed"
-            iconPath = item.metadata.bundle
         case .group(let group):
             count?.show("(\(group.children.count))")
-            if case .user = group.id { symbol = "person.crop.circle" }
-            else {
-                iconPath = group.children.first?.metadata.bundle
-                symbol = iconPath == nil ? "square.stack" : "app"
-            }
-        case .history(let item):
-            symbol = "app"
-            if item.isApp { iconPath = item.path }
-        case .startup(let app):
-            symbol = "power"
-            iconPath = app.bundle?.path
-            if app.bundle != nil {
-                count?.isHidden = false
-                count?.show(app.label, hint: app.label)
-            }
-        case .service: break
+        case .startup(let app) where app.bundle != nil:
+            count?.isHidden = false
+            count?.show(app.label, hint: app.label)
+        default: break
         }
-        setIcon(symbol: symbol, path: iconPath)
-        textField?.show(title, hint: displayedPage == .services ? title : row.path ?? title)
+        icon.update(row)
+        textField?.show(title, hint: row.path ?? title)
         if row.expandable { arrow?.setAccessibilityLabel(title) }
         needsLayout = true
     }
 
-    func configure(_ row: TableRow, page: Page, expanded: Bool, indent: Bool, totalMemory: Metric<UInt64>, diskTotal: Double) {
-        let preferences = Preferences.shared
-        let isCompact = preferences[.compact] == 1
-        let section = row.kind == .section
+    func configure(_ row: TableRow, page: Page, expanded: Bool, indent: Bool) {
+        let isCompact = Preferences.shared[.compact] == 1
         let styleChanged = page != displayedPage || row.kind != kind || compact != isCompact
         if styleChanged {
             displayedPage = page
             kind = row.kind
             compact = isCompact
-            let size: CGFloat = section ? 14 : (dense || compact || kind == .child ? 12 : 13)
+            let section = kind == .section
+            let size: CGFloat = section ? 14 : (compact || kind == .child ? 12 : 13)
+            textField?.font = .systemFont(ofSize: size, weight: section ? .semibold : .regular)
+        }
+        let count: Int = switch row {
+        case .group(let group): group.children.count
+        case .section(_, let count): count
+        default: 1
+        }
+        if styleChanged || row.id != displayedID || nameState?.count != count || nameState?.expanded != expanded
+            || nameState?.indent != indent || textField?.stringValue != row.name {
+            displayedID = row.id
+            configureName(row, expanded: expanded, indent: indent)
+            nameState = (expanded, count, indent)
+        }
+    }
+}
+
+@MainActor final class TableValue {
+    let column: Column
+    var frame = NSRect.zero
+    var view: NSView?
+    private(set) var hint: String?
+    private(set) var string = ""
+    private var heat = 0
+    private var muted = false
+    private var dense = false
+    private var font: NSFont?
+
+    init(_ column: Column) { self.column = column }
+
+    private func show(_ text: String, hint: String? = nil) {
+        string = text
+        self.hint = hint
+    }
+
+    private func show<T>(_ metric: Metric<T>, _ format: (T) -> String) {
+        show(metric.value.map(format) ?? "—", hint: metric.availability.explanation)
+    }
+
+    func configure(_ row: TableRow, page: Page, totalMemory: Metric<UInt64>, diskTotal: Double) -> Bool {
+        let preferences = Preferences.shared
+        let section = row.kind == .section
+        dense = page == .details || page == .services
+        let size: CGFloat = section ? 14 : (dense || preferences[.compact] == 1 || row.kind == .child ? 12 : 13)
+        let styleChanged = font?.pointSize != size
+        if styleChanged {
             let weight: NSFont.Weight = section ? .semibold : .regular
-            let font: NSFont = column.numeric ? .monospacedDigitSystemFont(ofSize: size, weight: weight) : .systemFont(ofSize: size, weight: weight)
-            if column == .name { textField?.font = font }
-            else { value.font = font; needsDisplay = true }
+            font = column.numeric ? .monospacedDigitSystemFont(ofSize: size, weight: weight) : .systemFont(ofSize: size, weight: weight)
         }
-        if column == .name {
-            let count: Int = switch row {
-            case .group(let group): group.children.count
-            case .section(_, let count): count
-            default: 1
-            }
-            if styleChanged || row.id != displayedID || nameState?.count != count || nameState?.expanded != expanded
-                || nameState?.indent != indent || textField?.stringValue != row.name {
-                displayedID = row.id
-                configureName(row, expanded: expanded, indent: indent)
-                nameState = (expanded, count, indent)
-            }
-            return
-        }
+        let oldText = string
+        let oldHeat = heat
         var intensity: Double?
-        if section {
+        if column == .name {
+            show(row.name, hint: page == .services ? row.name : row.path ?? row.name)
+        } else if section {
             show("")
         } else if case .history(let item) = row {
             switch column {
@@ -297,11 +282,46 @@ final class MonitorCell: NSTableCellView {
                 } else { text(row) }
             }
         } else { text(row) }
-        let muted = value.stringValue == "—" || column == .path || (column == .status && page.processList)
-        let color: NSColor = muted ? .secondaryLabelColor : .labelColor
-        if value.textColor != color { value.textColor = color; needsDisplay = true }
-        let level = section || preferences[.heatmap] == 2 ? 0 : heatLevel(intensity, page: page)
-        if heat != level { heat = level; needsDisplay = true }
+        muted = column != .name && string == "—" || column == .path || (column == .status && page.processList)
+        heat = section || preferences[.heatmap] == 2 ? 0 : heatLevel(intensity, page: page)
+        if let view {
+            if oldText != string { view.setAccessibilityValue(string) }
+            if view.toolTip != hint { view.toolTip = hint }
+        }
+        return string != oldText || heat != oldHeat || styleChanged
+    }
+
+    func draw(in row: NSTableRowView, icon: Bool) {
+        let style = row.interiorBackgroundStyle
+        if heat > 0 && style != .emphasized {
+            let accent = Preferences.shared[.heatmap] == 1 ? NSColor.systemOrange : NSColor.controlAccentColor
+            accent.withAlphaComponent(0.065 + CGFloat(heat - 1) * 0.077).setFill()
+            frame.fill()
+            NSColor.separatorColor.withAlphaComponent(0.075).setFill()
+            NSRect(x: frame.minX, y: 0, width: 1 / (row.window?.backingScaleFactor ?? 1), height: frame.height).fill()
+        }
+        guard !string.isEmpty, let font else { return }
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+        let color: NSColor = style == .emphasized ? .alternateSelectedControlTextColor :
+            (muted ? .secondaryLabelColor : .labelColor)
+        var rect = MonitorCell.textFrame(in: frame, name: column == .name, dense: dense)
+        if column == .name && icon {
+            rect = rect.divided(atDistance: dense ? 20 : 23, from: .minXEdge).remainder
+        }
+        rect = rect.insetBy(dx: 2, dy: 0)
+        let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
+        var line = CTLineCreateWithAttributedString(NSAttributedString(string: string, attributes: attributes))
+        if CTLineGetTypographicBounds(line, nil, nil, nil) > rect.width {
+            let token = CTLineCreateWithAttributedString(NSAttributedString(string: "…", attributes: attributes))
+            guard let clipped = CTLineCreateTruncatedLine(line, rect.width, column == .path ? .middle : .end, token) else { return }
+            line = clipped
+        }
+        let x = rect.minX + (column.numeric ? CTLineGetPenOffsetForFlush(line, 1, rect.width) : 0)
+        let matrix = context.textMatrix
+        defer { context.textMatrix = matrix }
+        context.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
+        context.textPosition = CGPoint(x: x, y: rect.minY + 2 + ceil(font.ascender))
+        CTLineDraw(line, context)
     }
 
     private func heatLevel(_ value: Double?, page: Page) -> Int {
@@ -319,7 +339,7 @@ final class MonitorCell: NSTableCellView {
     private func history<T>(_ metric: Metric<T>, missing: UInt64, _ format: (T) -> String) {
         show(metric, format)
         if missing > 0 && metric.value != nil {
-            toolTip = tr("Total of observed values. Missing samples: ", "仅合计有效值，缺失样本数：") + String(missing)
+            self.hint = tr("Total of observed values. Missing samples: ", "仅合计有效值，缺失样本数：") + String(missing)
         }
     }
 

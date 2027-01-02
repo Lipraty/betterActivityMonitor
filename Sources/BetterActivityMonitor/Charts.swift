@@ -57,7 +57,6 @@ final class HistoryChart: NSView {
     var showKernel = true
     var diskID: UInt64?
     var interfaceID: String?
-    private static let dash: [CGFloat] = [5, 4]
     // A single set of paths serves every core. Rebuild only when the layout changes.
     private struct Grid {
         let size: CGSize
@@ -154,12 +153,66 @@ final class HistoryChart: NSView {
         needsDisplay = true
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        guard let context = NSGraphicsContext.current?.cgContext, let timeline, timeline.count > 0 else { return }
+    // One vector scene for the entire chart, even when every logical core is visible.
+    private let gridLines = CAShapeLayer()
+    private let area = CAShapeLayer()
+    private let line = CAShapeLayer()
+    private let secondary = CAShapeLayer()
+    private let border = CAShapeLayer()
+    private let clip = CAShapeLayer()
+    private let plot = CALayer()
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        guard let layer else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        if plot.superlayer == nil {
+            plot.mask = clip
+            plot.sublayers = [gridLines, area, line, secondary]
+            layer.addSublayer(plot)
+            layer.addSublayer(border)
+            for stroke in [gridLines, line, secondary, border] {
+                stroke.fillColor = nil
+                stroke.lineJoin = .round
+            }
+            secondary.lineDashPattern = [5, 4]
+            gridLines.opacity = 0.085
+            area.opacity = 0.19
+        }
         let rect = bounds
-        guard rect.width > 0, rect.height > 0 else { return }
+        plot.frame = rect
+        for shape in [clip, gridLines, area, line, secondary, border] { shape.frame = rect }
+        guard let timeline, timeline.count > 0, rect.width > 1, rect.height > 1 else {
+            plot.isHidden = true
+            border.isHidden = true
+            return
+        }
+        plot.isHidden = false
+        border.isHidden = false
         let cores = timeline[timeline.count - 1].sample.cpu.corePercents.count
-        if resource == .cpu && logicalCores && cores > 0 {
+        let perCore = resource == .cpu && logicalCores && cores > 0
+        let borders = CGMutablePath()
+        let lines = CGMutablePath()
+        let fill = CGMutablePath()
+        let primary = CGMutablePath()
+        let extra = CGMutablePath()
+        func append(_ cell: CGRect, core: Int?) {
+            guard cell.width > 1, cell.height > 1 else { return }
+            if grid?.size != cell.size || grid?.perCore != perCore || grid?.miniature != miniature {
+                grid = Grid(size: cell.size, miniature: miniature, perCore: perCore)
+            }
+            guard let grid else { return }
+            let offset = CGAffineTransform(translationX: cell.minX, y: cell.minY)
+            borders.addPath(grid.border, transform: offset)
+            if let path = grid.lines { lines.addPath(path, transform: offset) }
+            let inner = cell.insetBy(dx: 0, dy: 1.25)
+            appendSeries(timeline, inner, core: core, stroke: primary, fill: fill)
+            if overlay { appendSeries(timeline, inner, core: nil, stroke: extra, fill: nil) }
+        }
+        if perCore {
             let ideal = sqrt(CGFloat(cores) * rect.width / rect.height)
             // Prefer complete rows (e.g. 4 × 3 instead of 5 + 5 + 2 on a twelve-core Mac).
             let columns = (1...cores).min { a, b in
@@ -173,79 +226,54 @@ final class HistoryChart: NSView {
             for core in 0..<cores {
                 let cell = CGRect(x: rect.minX + CGFloat(core % columns) * width,
                                   y: rect.maxY - CGFloat(core / columns + 1) * height, width: width, height: height)
-                plot(context, timeline, cell.insetBy(dx: 3, dy: 3), core: core)
+                append(cell.insetBy(dx: 3, dy: 3), core: core)
             }
         } else {
-            plot(context, timeline, rect, core: nil)
+            append(rect, core: nil)
         }
-    }
-
-    private func plot(_ context: CGContext, _ timeline: Timeline, _ frame: CGRect, core: Int?) {
-        guard frame.width > 1, frame.height > 1 else { return }
-        if grid?.size != frame.size || grid?.perCore != (core != nil) || grid?.miniature != miniature {
-            grid = Grid(size: frame.size, miniature: miniature, perCore: core != nil)
-        }
-        guard let grid else { return }
-        let rect = CGRect(origin: .zero, size: frame.size)
-        context.saveGState()
-        context.translateBy(x: frame.minX, y: frame.minY)
-        context.saveGState()
-        context.addPath(grid.border)
-        context.clip()
-        if let lines = grid.lines {
-            context.setStrokeColor(NSColor.labelColor.cgColor)
-            context.setAlpha(0.085)
-            context.setLineWidth(1)
-            context.addPath(lines)
-            context.strokePath()
-        }
-        context.setLineJoin(.round)
-        context.setLineWidth(miniature || core != nil ? 1 : 1.45)
-        let plotRect = rect.insetBy(dx: 0, dy: 1.25)
-        drawSeries(context, timeline, plotRect, core: core, second: false)
-        if overlay {
-            context.setLineDash(phase: 0, lengths: Self.dash)
-            drawSeries(context, timeline, plotRect, core: nil, second: true)
-        }
-        context.restoreGState()
-        context.addPath(grid.border)
-        context.setLineWidth(1)
-        context.setStrokeColor(NSColor.separatorColor.cgColor)
-        context.strokePath()
-        context.restoreGState()
-    }
-
-    private func drawSeries(_ context: CGContext, _ timeline: Timeline, _ rect: CGRect, core: Int?, second: Bool) {
+        border.path = borders
+        clip.path = borders
+        border.strokeColor = NSColor.separatorColor.cgColor
+        gridLines.path = lines
+        gridLines.strokeColor = NSColor.labelColor.cgColor
         let color = resource.color.cgColor
-        context.setStrokeColor(color)
-        if !second { context.setFillColor(color) }
-        // A fill closes each contiguous run against its own baseline. Never connect across a pause.
-        for pass in (second ? 1 : 0)...1 {
-            context.setAlpha(pass == 0 ? 0.19 : 1)
-            var firstX: CGFloat?
-            var last = CGPoint.zero
-            func finish() {
-                guard let firstX else { return }
-                if pass == 0 {
-                    context.addLine(to: CGPoint(x: last.x, y: rect.minY))
-                    context.addLine(to: CGPoint(x: firstX, y: rect.minY))
-                    context.fillPath()
-                } else {
-                    if last.x == firstX { context.addLine(to: CGPoint(x: last.x - 1, y: last.y)) }
-                    context.strokePath()
-                }
-            }
-            for i in 0..<timeline.count {
-                let frame = timeline[i]
-                let reading = value(frame.sample, second: second, core: core)
-                if frame.gap || reading == nil { finish(); firstX = nil }
-                guard let reading else { continue }
-                let x = rect.maxX - (timeline.now - frame.time) / 60 * rect.width
-                let y = rect.minY + min(1, max(0, reading / ceiling)) * rect.height
-                last = CGPoint(x: x, y: y)
-                if firstX == nil { firstX = x; context.move(to: last) } else { context.addLine(to: last) }
-            }
-            finish()
+        line.lineWidth = miniature || perCore ? 1 : 1.45
+        secondary.lineWidth = line.lineWidth
+        area.fillColor = color
+        line.strokeColor = color
+        secondary.strokeColor = color
+        area.path = fill
+        line.path = primary
+        secondary.path = extra
+    }
+
+    private func appendSeries(_ timeline: Timeline, _ rect: CGRect, core: Int?, stroke: CGMutablePath, fill: CGMutablePath?) {
+        var firstX: CGFloat?
+        var last = CGPoint.zero
+        func finish() {
+            guard let firstX else { return }
+            if last.x == firstX { stroke.addLine(to: CGPoint(x: last.x - 1, y: last.y)) }
+            fill?.addLine(to: CGPoint(x: last.x, y: rect.minY))
+            fill?.addLine(to: CGPoint(x: firstX, y: rect.minY))
+            fill?.closeSubpath()
         }
+        for i in 0..<timeline.count {
+            let frame = timeline[i]
+            let reading = value(frame.sample, second: fill == nil, core: core)
+            if frame.gap || reading == nil { finish(); firstX = nil }
+            guard let reading else { continue }
+            let x = rect.maxX - (timeline.now - frame.time) / 60 * rect.width
+            let y = rect.minY + min(1, max(0, reading / ceiling)) * rect.height
+            last = CGPoint(x: x, y: y)
+            if firstX == nil {
+                firstX = x
+                stroke.move(to: last)
+                fill?.move(to: last)
+            } else {
+                stroke.addLine(to: last)
+                fill?.addLine(to: last)
+            }
+        }
+        finish()
     }
 }
