@@ -145,7 +145,8 @@ func coreGridFitsEveryTier(counts: [Int]) {
         view.isHidden ? [] : ((view as? NSTextField).map { [$0.stringValue] } ?? []) + view.subviews.flatMap(labels)
     }
     let visible = labels(view)
-    for text in ["Wi-Fi", "en0", "802.11be (Wi-Fi 7)", "1921 Mbps", "85 (6 GHz, 160 MHz)", "-32 / -97 dBm", "WPA3 Personal",
+    for text in ["Wi-Fi", "en0", "802.11be (Wi-Fi 7)", "1921 Mbps", "85 (6 GHz, 160 MHz)",
+                 "-32 / -97 dBm · " + tr("Excellent", "极佳"), "WPA3 Personal",
                  "10.0.0.4, 10.0.0.5, 10.0.0.6", "fe80::4, fe80::5, fe80::6"] {
         #expect(visible.contains(text), "missing \(text)")
     }

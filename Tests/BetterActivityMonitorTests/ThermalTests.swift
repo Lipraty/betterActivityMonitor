@@ -228,7 +228,8 @@ struct ThermalTests {
         view.update(snapshot, target: .network("en1"))
         let wifiLabels = visibleLabels()
         #expect(wifiLabels.contains("46.6 °C"))
-        #expect(wifiLabels.contains("65 dB"))
+        #expect(wifiLabels.contains("-32 / -97 dBm · " + tr("Excellent", "极佳")))
+        #expect(wifiLabels.contains("65 dB · " + tr("Excellent", "极佳")))
         #expect(wifiLabels.contains("20 mW"))
         #expect(wifiLabels.contains("2.0 GiB"))
 
@@ -260,5 +261,15 @@ struct ThermalTests {
         #expect(InterfaceSample.linkDescription(speedBps: nil, mediaSubType: "autoselect",
                                                 mediaOptions: [], chinese: false) == nil)
         #expect(WiFiLink(phyMode: nil, transmitRate: 0, channel: nil, signal: -35, noise: -95, security: nil).snr == 60)
+        #expect(WiFiLink.Quality.forSignal(-39) == .excellent)
+        #expect(WiFiLink.Quality.forSignal(-55) == .veryGood)
+        #expect(WiFiLink.Quality.forSignal(-65) == .good)
+        #expect(WiFiLink.Quality.forSignal(-75) == .fair)
+        #expect(WiFiLink.Quality.forSignal(-85) == .poor)
+        #expect(WiFiLink.Quality.forSNR(55) == .excellent)
+        #expect(WiFiLink.Quality.forSNR(30) == .veryGood)
+        #expect(WiFiLink.Quality.forSNR(20) == .good)
+        #expect(WiFiLink.Quality.forSNR(12) == .fair)
+        #expect(WiFiLink.Quality.forSNR(8) == .poor)
     }
 }

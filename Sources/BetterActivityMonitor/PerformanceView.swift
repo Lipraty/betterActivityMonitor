@@ -101,9 +101,10 @@ final class PerformanceView: NSView {
             usedPositions |= 1 << position
             highlightRows = max(highlightRows, position / (resource == .cpu ? 3 : 2) + 1)
         }
-        func detail<T>(_ title: String, _ value: Metric<T>, hint: String? = nil, _ format: (T) -> String) {
+        func detail<T>(_ title: String, _ value: Metric<T>, hint: String? = nil,
+                       badge: (String, NSColor)? = nil, _ format: (T) -> String) {
             guard detailCount < details.count else { return }
-            details[detailCount].show(title, value, format, hint: hint)
+            details[detailCount].show(title, value, format, hint: hint, badge: badge)
             detailCount += 1
         }
         func thermalHint(_ metric: Metric<ThermalReading>) -> String? {
@@ -237,15 +238,34 @@ final class PerformanceView: NSView {
                     if wifi.transmitRate > 0 { detail(tr("Tx rate", "传输速率"), .available(wifi.transmitRate)) { String(format: "%.0f Mbps", $0) } }
                     if let channel = wifi.channel { detail(tr("Channel", "信道"), .available(channel)) { $0 } }
                     if wifi.signal < 0 {
-                        detail(tr("Signal / Noise", "信号 / 噪声"), .available("\(wifi.signal) / \(wifi.noise) dBm")) { $0 }
+                        let signalGrade = wifi.signalQuality
+                        let signalHint = tr(
+                            "Signal \(wifi.signal) dBm (\(signalGrade?.title ?? "") · ≥ -50 Excellent, -60 Very Good, -70 Good, -80 Fair) · Noise \(wifi.noise) dBm",
+                            "信号强度 \(wifi.signal) dBm（\(signalGrade?.title ?? "") · ≥ -50 极佳，-60 优秀，-70 良好，-80 一般）· 背景噪声 \(wifi.noise) dBm"
+                        )
+                        detail(tr("Signal / Noise", "信号 / 噪声"), .available("\(wifi.signal) / \(wifi.noise) dBm"),
+                               hint: signalHint, badge: signalGrade.map { ($0.title, $0.color) }) { $0 }
                         if let snr = wifi.snr {
-                            detail(tr("SNR", "信噪比"), .available(snr)) { "\($0) dB" }
+                            let snrGrade = wifi.snrQuality
+                            let snrHint = tr(
+                                "SNR \(snr) dB (\(snrGrade?.title ?? "") · ≥ 40 Excellent, ≥ 25 Very Good, ≥ 15 Good, < 10 Poor)",
+                                "信噪比 \(snr) dB（\(snrGrade?.title ?? "") · ≥ 40 极佳，≥ 25 优秀，≥ 15 良好，< 10 差）"
+                            )
+                            detail(tr("SNR", "信噪比"), .available(snr), hint: snrHint,
+                                   badge: snrGrade.map { ($0.title, $0.color) }) { "\($0) dB" }
                         }
                     }
                     if wifi.transmitPower > 0 {
                         detail(tr("Tx power", "发射功率"), .available(wifi.transmitPower)) { "\($0) mW" }
                     }
-                    if let security = wifi.security { detail(tr("Security", "安全性"), .available(security)) { $0 } }
+                    if let security = wifi.security {
+                        let warning: (String, NSColor)? = switch security {
+                        case "Open": (tr("Unencrypted", "未加密"), .systemRed)
+                        case "WEP": (tr("Weak", "较弱"), .systemOrange)
+                        default: nil
+                        }
+                        detail(tr("Security", "安全性"), .available(security), badge: warning) { $0 }
+                    }
                 }
                 if let mtu = adapter.mtu {
                     detail("MTU", .available(mtu), String.init)
@@ -253,7 +273,10 @@ final class PerformanceView: NSView {
                 if let rxErr = adapter.receiveErrors, let txErr = adapter.sendErrors, let drops = adapter.drops {
                     let errorHint = tr("RX errors: \(rxErr) · TX errors: \(txErr) · Drops: \(drops)",
                                        "接收错误：\(rxErr) · 发送错误：\(txErr) · 丢包：\(drops)")
-                    detail(tr("Errors / Drops", "错误 / 丢包"), .available("\(rxErr + txErr) / \(drops)"), hint: errorHint) { $0 }
+                    let issue: (String, NSColor)? = (rxErr + txErr > 0 || drops > 0)
+                        ? (tr("Issues", "有异常"), .systemOrange) : nil
+                    detail(tr("Errors / Drops", "错误 / 丢包"), .available("\(rxErr + txErr) / \(drops)"),
+                           hint: errorHint, badge: issue) { $0 }
                 }
                 if let gateway = adapter.gateway {
                     detail(tr("Gateway", "网关"), .available(gateway)) { $0 }
@@ -398,15 +421,69 @@ private final class Fact: NSView {
     }
 
     private var naturalWidth: CGFloat = 0
-    func show<T>(_ name: String, _ metric: Metric<T>, _ format: (T) -> String, hint: String? = nil) {
+    private var lastBadgeText: String?
+    private var lastBadgeColor: NSColor?
+    private var lastBaseText: String?
+
+    func show<T>(_ name: String, _ metric: Metric<T>, _ format: (T) -> String,
+                 hint: String? = nil, badge: (String, NSColor)? = nil) {
         isHidden = false
         title.show(name, hint: hint ?? name)
         let text = metric.value.map(format) ?? "—"
-        if large, value.stringValue != text {
-            naturalWidth = ceil((text as NSString).size(withAttributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 21, weight: .regular)]).width) + 5
-            needsLayout = true
+        let tooltip = metric.availability.explanation ?? hint ?? text
+        if large {
+            if value.stringValue != text {
+                naturalWidth = ceil((text as NSString).size(withAttributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 21, weight: .regular)]).width) + 5
+                needsLayout = true
+            }
+            lastBadgeText = nil
+            lastBadgeColor = nil
+            lastBaseText = text
+            value.show(text, hint: tooltip)
+            return
         }
-        value.show(text, hint: metric.availability.explanation ?? hint ?? text)
+        if let badge, metric.value != nil {
+            if lastBaseText != text || lastBadgeText != badge.0 || lastBadgeColor != badge.1 {
+                let font = value.font ?? .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+                let attributed = NSMutableAttributedString(string: text, attributes: [.font: font, .foregroundColor: NSColor.labelColor])
+                attributed.append(NSAttributedString(string: " · " + badge.0, attributes: [.font: font, .foregroundColor: badge.1]))
+                value.attributedStringValue = attributed
+                lastBaseText = text
+                lastBadgeText = badge.0
+                lastBadgeColor = badge.1
+            }
+            if value.toolTip != tooltip { value.toolTip = tooltip }
+        } else {
+            if lastBadgeText != nil {
+                lastBadgeText = nil
+                lastBadgeColor = nil
+                lastBaseText = nil
+                value.stringValue = ""
+            }
+            lastBaseText = text
+            value.show(text, hint: tooltip)
+        }
+    }
+}
+
+private extension WiFiLink.Quality {
+    @MainActor var title: String {
+        switch self {
+        case .excellent: tr("Excellent", "极佳")
+        case .veryGood: tr("Very Good", "优秀")
+        case .good: tr("Good", "良好")
+        case .fair: tr("Fair", "一般")
+        case .poor: tr("Poor", "差")
+        }
+    }
+
+    var color: NSColor {
+        switch self {
+        case .excellent, .veryGood: .systemGreen
+        case .good: .systemTeal
+        case .fair: .systemOrange
+        case .poor: .systemRed
+        }
     }
 }
 

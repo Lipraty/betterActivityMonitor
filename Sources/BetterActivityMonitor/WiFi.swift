@@ -22,8 +22,40 @@ struct WiFiLink: Equatable, Sendable {
         self.transmitPower = transmitPower
     }
 
+    enum Quality: Int, Equatable, Sendable {
+        case excellent, veryGood, good, fair, poor
+
+        static func forSignal(_ rssi: Int) -> Self {
+            switch rssi {
+            case (-50)...: .excellent
+            case (-60)...(-51): .veryGood
+            case (-70)...(-61): .good
+            case (-80)...(-71): .fair
+            default: .poor
+            }
+        }
+
+        static func forSNR(_ snr: Int) -> Self {
+            switch snr {
+            case 40...: .excellent
+            case 25...39: .veryGood
+            case 15...24: .good
+            case 10...14: .fair
+            default: .poor
+            }
+        }
+    }
+
     var snr: Int? {
         signal < 0 && noise < 0 ? signal - noise : nil
+    }
+
+    var signalQuality: Quality? {
+        signal < 0 ? .forSignal(signal) : nil
+    }
+
+    var snrQuality: Quality? {
+        snr.map(Quality.forSNR)
     }
 
     static func phyMode(_ mode: CWPHYMode, band: CWChannelBand?) -> String? {
