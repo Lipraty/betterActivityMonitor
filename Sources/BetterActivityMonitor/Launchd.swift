@@ -422,7 +422,7 @@ enum LaunchdParser {
             else if status == "?" { exit = nil; unknownStatus = true }
             else if let value = Int32(status), value != Int32.min { exit = value < 0 ? .signal(-value) : .code(value) }
             else if status.hasPrefix("("), status.hasSuffix(")") { exit = .reported(String(status)) }
-            else { exit = .reported(String(status)) }
+            else { throw error }
             let label = fields[2].trimmingCharacters(in: .whitespaces)
             guard !label.isEmpty,
                   rows.updateValue(Row(pid: pid == 0 ? nil : pid, exit: exit, unknownStatus: unknownStatus), forKey: label) == nil
