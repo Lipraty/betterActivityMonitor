@@ -21,6 +21,28 @@ private final class MonitorHeader: NSTableHeaderView {
     }
     required init?(coder: NSCoder) { nil }
 
+    // A tall two-line header otherwise starts a large graphics pool for a small strip of text.
+    override var wantsUpdateLayer: Bool { summary }
+
+    override func updateLayer() {
+        guard let layer, !bounds.isEmpty else { return }
+        let scale = window?.backingScaleFactor ?? layer.contentsScale
+        guard let context = CGContext(data: nil, width: Int(ceil(bounds.width * scale)),
+                                      height: Int(ceil(bounds.height * scale)), bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return }
+        context.scaleBy(x: scale, y: scale)
+        if isFlipped {
+            context.translateBy(x: 0, y: bounds.height)
+            context.scaleBy(x: 1, y: -1)
+        }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: isFlipped)
+        super.draw(bounds)
+        NSGraphicsContext.restoreGraphicsState()
+        layer.contents = context.makeImage()
+    }
+
     func update(_ text: String, column: NSTableColumn, index: Int) {
         guard totals[column.identifier] != text else { return }
         totals[column.identifier] = text
@@ -83,9 +105,144 @@ private final class MonitorHeaderCell: NSTableHeaderCell {
     }
 }
 
+private extension Page {
+    var interactiveNames: Bool { self == .processes || self == .users || self == .startup }
+}
+
+/// Draw the read-only columns in a single pass. Keep the interactive name cell native.
+private final class ActivityRow: NSTableRowView, NSViewToolTipOwner {
+    // Dense rows have no heat map. Keep their backing store just tall enough for the text,
+    // and let AppKit draw the alternating background and selection across the full row.
+    private final class TextBand: NSView {
+        override var isFlipped: Bool { true }
+        override func draw(_ dirtyRect: NSRect) {
+            (superview as? ActivityRow)?.drawValues(in: self)
+        }
+    }
+
+    private var band: TextBand?
+    private var canvas: NSView { band ?? self }
+    private weak var table: NSTableView?
+    private var icon: RowIcon?
+    private var cells: [NSUserInterfaceItemIdentifier: TableValue] = [:]
+
+    func prepare(in list: NSTableView, page: Page) {
+        table = list
+        if page == .details || page == .services, band == nil {
+            let text = TextBand()
+            text.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(text)
+            band = text
+        }
+        if page == .details || page == .history, icon == nil {
+            let image = RowIcon()
+            image.translatesAutoresizingMaskIntoConstraints = false
+            icon = image
+            addSubview(image)
+        }
+        let columns = list.tableColumns
+        for (id, cell) in cells where !columns.contains(where: { $0.identifier == id }) {
+            cell.view?.removeFromSuperview()
+            cells.removeValue(forKey: id)
+        }
+        for column in columns {
+            let id = column.identifier
+            guard let field = Column(rawValue: id.rawValue), !page.interactiveNames || field != .name else { continue }
+            if cells[id] == nil { cells[id] = TableValue(field) }
+            cells[id]?.view?.setAccessibilityLabel(column.title)
+        }
+        needsLayout = true
+    }
+
+    func update(_ row: TableRow, page: Page, totalMemory: Metric<UInt64>, diskTotal: Double) {
+        icon?.update(row)
+        for cell in cells.values {
+            let hadHint = cell.hint != nil
+            if cell.configure(row, page: page, totalMemory: totalMemory, diskTotal: diskTotal) {
+                canvas.setNeedsDisplay(cell.frame)
+            }
+            if hadHint != (cell.hint != nil) { needsLayout = true }
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        guard let table else { return }
+        if let band {
+            let inset = max(0, floor((bounds.height - 17) / 2))
+            let rect = bounds.insetBy(dx: 0, dy: inset)
+            if band.frame != rect {
+                band.frame = rect
+                band.bounds = rect
+                band.needsDisplay = true
+            }
+        }
+        removeAllToolTips()
+        for (index, column) in table.tableColumns.enumerated() {
+            guard let cell = cells[column.identifier] else { continue }
+            let x = convert(table.rect(ofColumn: index), from: table).minX
+            let frame = NSRect(x: x, y: 0, width: column.width, height: bounds.height)
+            if let icon, cell.column == .name {
+                let size: CGFloat = bounds.height <= 21 ? 14 : 17
+                icon.frame = NSRect(x: x + 2, y: round(bounds.midY - size / 2), width: size, height: size)
+            }
+            if frame != cell.frame {
+                cell.frame = frame
+                cell.view?.frame = frame
+                canvas.needsDisplay = true
+            }
+            if cell.hint != nil { addToolTip(frame, owner: self, userData: nil) }
+        }
+    }
+
+    func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint, userData data: UnsafeMutableRawPointer?) -> String {
+        cells.values.first { $0.frame.contains(point) }?.hint ?? ""
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        if band == nil { drawValues(in: self) }
+    }
+
+    private func drawValues(in view: NSView) {
+        for cell in cells.values where view.needsToDraw(cell.frame) { cell.draw(in: self, icon: icon != nil) }
+    }
+
+    override var isSelected: Bool { didSet { if oldValue != isSelected { canvas.needsDisplay = true } } }
+    override var isEmphasized: Bool { didSet { if oldValue != isEmphasized { canvas.needsDisplay = true } } }
+
+    func valueView(for column: NSTableColumn) -> NSView? {
+        guard let cell = cells[column.identifier] else { return nil }
+        if let view = cell.view { return view }
+        // Only materialize a view if AppKit or an accessibility client asks for this column.
+        let view = NSView(frame: cell.frame)
+        view.translatesAutoresizingMaskIntoConstraints = false
+        view.setAccessibilityElement(true)
+        view.setAccessibilityRole(.staticText)
+        view.setAccessibilityLabel(column.title)
+        view.setAccessibilityValue(cell.string)
+        view.toolTip = cell.hint
+        addSubview(view)
+        cell.view = view
+        return view
+    }
+
+    override func accessibilityChildren() -> [Any]? {
+        for column in table?.tableColumns ?? [] { _ = valueView(for: column) }
+        return super.accessibilityChildren()
+    }
+}
+
 private final class ActivityList: NSTableView {
     var contextualMenu: ((Int) -> NSMenu?)?
     var toggleDisclosure: ((Bool) -> Bool)?
+
+    override func view(atColumn column: Int, row: Int, makeIfNecessary make: Bool) -> NSView? {
+        if let view = super.view(atColumn: column, row: row, makeIfNecessary: make) { return view }
+        guard tableColumns.indices.contains(column),
+              let view = rowView(atRow: row, makeIfNecessary: make) as? ActivityRow else { return nil }
+        return view.valueView(for: tableColumns[column])
+    }
 
     override func menu(for event: NSEvent) -> NSMenu? {
         let clicked = row(at: convert(event.locationInWindow, from: nil))
@@ -110,6 +267,7 @@ final class ActivityTable: NSView, NSTableViewDataSource, NSTableViewDelegate {
     private var records: [TableRow] = []
     private var diskTotal = 0.0
     private var compact = false
+    private var chinese = false
     private var outline = false
     private var updating = false
     private(set) var rows = [TableRow]()
@@ -117,13 +275,19 @@ final class ActivityTable: NSView, NSTableViewDataSource, NSTableViewDelegate {
     var onOpen: ((TableRow) -> Void)?
     var onMenu: ((TableRow) -> NSMenu?)?
 
-    var selected: TableRow? { rows.indices.contains(list.selectedRow) ? rows[list.selectedRow] : nil }
+    var selected: TableRow? {
+        guard !isHidden, !scroll.isHidden, rows.indices.contains(list.selectedRow) else { return nil }
+        return rows[list.selectedRow]
+    }
     var displayedProcesses: [ProcessSample] { snapshot?.processes ?? [] }
     var matchedCount: Int { projection.matchedCount }
     var totalCount: Int { projection.totalCount }
     var search: String {
         get { projection.query }
-        set { projection.query = newValue; project() }
+        set {
+            projection.query = newValue
+            if !scroll.isHidden { project() }
+        }
     }
 
     override init(frame: NSRect) {
@@ -161,25 +325,47 @@ final class ActivityTable: NSView, NSTableViewDataSource, NSTableViewDelegate {
     }
     required init?(coder: NSCoder) { nil }
 
+    // Keep reusable row views and their geometry, but release the source arrays when hidden.
+    func releaseSource() {
+        snapshot = nil
+        records = []
+    }
+
     func configure(_ page: Page) {
         updating = true
-        self.page = page
+        defer { updating = false }
         projection = TableProjection()
-        rows = []
-        records = []
-        snapshot = nil
+        releaseSource()
         list.deselectAll(nil)
+        // The sticky header covers the first row at document origin zero.
+        let top = NSPoint(x: 0, y: -scroll.contentView.contentInsets.top)
+        if scroll.contentView.bounds.origin != top { list.scroll(top) }
+        empty.show(tr("Loading…", "正在载入…"))
+        empty.isHidden = false
+        // Keep materialized cells for the next projection, but never expose old rows while loading.
+        scroll.isHidden = true
+        let fields = Column.all(for: page)
+        let preferences = Preferences.shared
+        let descriptor = NSSortDescriptor(key: Column.name.rawValue, ascending: true)
+        if self.page == page, compact == (preferences[.compact] == 1), chinese == preferences.chinese,
+           list.tableColumns.elementsEqual(fields, by: { $0.identifier.rawValue == $1.rawValue }) {
+            if list.sortDescriptors != [descriptor] { list.sortDescriptors = [descriptor] }
+            return
+        }
+        self.page = page
+        chinese = preferences.chinese
+        rows = []
         list.reloadData()
         for column in list.tableColumns { list.removeTableColumn(column) }
         let summary = page == .processes || page == .users
-        compact = Preferences.shared[.compact] == 1
+        compact = preferences[.compact] == 1
         outline = false
         let dense = page == .details || page == .services
         list.usesAlternatingRowBackgroundColors = dense
         list.rowHeight = dense ? (compact ? 18 : 21) : (compact ? 22 : 28)
         list.intercellSpacing = .zero
         list.headerView = MonitorHeader(width: list.bounds.width, summary: summary, dense: dense)
-        for field in Column.all(for: page) {
+        for field in fields {
             let column = NSTableColumn(identifier: .init(field.rawValue))
             column.headerCell = MonitorHeaderCell(textCell: "")
             if field == .name && page == .users { column.title = Column.user.title }
@@ -193,18 +379,14 @@ final class ActivityTable: NSView, NSTableViewDataSource, NSTableViewDelegate {
             }
             list.addTableColumn(column)
         }
-        list.sortDescriptors = [NSSortDescriptor(key: Column.name.rawValue, ascending: true)]
+        list.sortDescriptors = [descriptor]
         if let first = list.tableColumns.first, page != .details {
             let width = list.tableColumns.dropFirst().reduce(0) { $0 + $1.width }
             let inset = list.rect(ofColumn: 0).maxX - first.width
             first.width = max(first.minWidth, scroll.contentSize.width - width - 2 * inset)
         }
         list.setAccessibilityLabel(page.title)
-        list.scroll(.zero)
         list.reloadData()
-        empty.show(tr("Loading…", "正在载入…"))
-        empty.isHidden = false
-        updating = false
     }
 
     func update(_ snapshot: Snapshot) {
@@ -255,7 +437,7 @@ final class ActivityTable: NSView, NSTableViewDataSource, NSTableViewDelegate {
     }
 
     func select(_ id: RowID) {
-        guard let index = rows.firstIndex(where: { $0.id == id }) else { return }
+        guard !scroll.isHidden, let index = rows.firstIndex(where: { $0.id == id }) else { return }
         list.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
         list.scrollRowToVisible(index)
     }
@@ -290,7 +472,9 @@ final class ActivityTable: NSView, NSTableViewDataSource, NSTableViewDelegate {
                 resized.insert(index)
             }
         }
-        if rows.count != count || !resized.isEmpty {
+        if count != rows.count && (count == 0 || rows.isEmpty) {
+            list.reloadData()
+        } else if rows.count != count || !resized.isEmpty {
             // noteNumberOfRowsChanged animates even when only off-screen PIDs came or went.
             // Keep the visible rows in place and adjust the tail without a display-link animation.
             NSAnimationContext.runAnimationGroup { context in
@@ -307,15 +491,19 @@ final class ActivityTable: NSView, NSTableViewDataSource, NSTableViewDelegate {
         // Update only cells AppKit has materialized. Keeping the row views avoids selection flicker
         // and rebuilding the accessibility tree every second when the data is re-sorted.
         list.enumerateAvailableRowViews { [self] rowView, index in
-            guard rows.indices.contains(index) else { return }
-            for column in 0..<rowView.numberOfColumns {
-                if let cell = rowView.view(atColumn: column) as? MonitorCell { populate(cell, with: rows[index]) }
-            }
+            guard rows.indices.contains(index), let view = rowView as? ActivityRow else { return }
+            populate(view, with: rows[index])
         }
         if let selection, let index = rows.firstIndex(where: { $0.id == selection }) {
             if index != list.selectedRow { list.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false) }
         } else if list.selectedRow >= 0 { list.deselectAll(nil) }
         if empty.isHidden == rows.isEmpty { empty.isHidden = !rows.isEmpty }
+        if scroll.isHidden {
+            scroll.isHidden = false
+            if !rows.isEmpty, list.visibleRect.minY + scroll.contentView.contentInsets.top > list.rect(ofRow: 0).minY {
+                list.scrollRowToVisible(0)
+            }
+        }
         if rows.isEmpty {
             empty.show(!search.isEmpty ? tr("No matching results", "没有匹配的结果") :
                 (page == .history ? tr("No usage recorded yet", "尚未记录用量") : tr("No items", "没有项目")))
@@ -339,20 +527,42 @@ final class ActivityTable: NSView, NSTableViewDataSource, NSTableViewDelegate {
         }
     }
 
-    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard let identifier = tableColumn?.identifier, let field = Column(rawValue: identifier.rawValue),
-              rows.indices.contains(row) else { return nil }
-        let cell = tableView.makeView(withIdentifier: identifier, owner: nil) as? MonitorCell ?? MonitorCell(field)
-        populate(cell, with: rows[row])
-        return cell
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        let id = NSUserInterfaceItemIdentifier("ActivityRow")
+        let view = tableView.makeView(withIdentifier: id, owner: nil) as? ActivityRow ?? ActivityRow()
+        view.identifier = id
+        return view
     }
 
-    private func populate(_ cell: MonitorCell, with row: TableRow) {
-        let name = cell.identifier?.rawValue == Column.name.rawValue
-        let disclosure = name && row.expandable
-        cell.configure(row, page: page, expanded: disclosure && projection.expanded(row.id), indent: outline,
-                       totalMemory: snapshot?.system.memory.totalBytes ?? .unavailable(.temporarilyUnavailable), diskTotal: diskTotal)
-        if disclosure {
+    func tableView(_ tableView: NSTableView, didAdd rowView: NSTableRowView, forRow row: Int) {
+        guard let view = rowView as? ActivityRow, rows.indices.contains(row) else { return }
+        view.prepare(in: tableView, page: page)
+        populate(view, with: rows[row])
+    }
+
+    func tableViewColumnDidResize(_ notification: Notification) {
+        list.enumerateAvailableRowViews { view, _ in view.needsLayout = true }
+    }
+
+    func tableViewColumnDidMove(_ notification: Notification) {
+        list.enumerateAvailableRowViews { view, _ in view.needsLayout = true }
+    }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        guard page.interactiveNames,
+              let identifier = tableColumn?.identifier, identifier.rawValue == Column.name.rawValue,
+              rows.indices.contains(row) else { return nil }
+        return tableView.makeView(withIdentifier: identifier, owner: nil) as? MonitorCell ?? MonitorCell(frame: .zero)
+    }
+
+    private func populate(_ view: ActivityRow, with row: TableRow) {
+        let memory = snapshot?.system.memory.totalBytes ?? .unavailable(.temporarilyUnavailable)
+        view.update(row, page: page, totalMemory: memory, diskTotal: diskTotal)
+        guard page.interactiveNames else { return }
+        let name = list.column(withIdentifier: .init(Column.name.rawValue))
+        guard name >= 0, let cell = view.view(atColumn: name) as? MonitorCell else { return }
+        cell.configure(row, page: page, expanded: row.expandable && projection.expanded(row.id), indent: outline)
+        if row.expandable {
             cell.onToggle = { [weak self, id = row.id] in self?.toggle(id) }
         } else { cell.onToggle = nil }
     }

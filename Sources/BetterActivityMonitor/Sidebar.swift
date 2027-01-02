@@ -211,7 +211,9 @@ final class Sidebar: NSViewController, NSTableViewDataSource, NSTableViewDelegat
 }
 
 final class DetailPane: NSViewController {
-    let table = ActivityTable()
+    // Keep each visited table attached so AppKit can reuse its columns and visible row views.
+    private(set) var table = ActivityTable()
+    private lazy var tables = [Page.processes: table]
     let timeline = Timeline()
     lazy var performance = PerformanceSplit(timeline: timeline)
     let toolbarTitle = NSStackView()
@@ -268,30 +270,54 @@ final class DetailPane: NSViewController {
 
     func showError(_ text: String?) {
         message.show(text ?? "", hint: text)
-        warning.isHidden = text == nil
+        if warning.isHidden != (text == nil) { warning.isHidden = text == nil }
     }
 
     func present(_ page: Page, settings: SettingsView? = nil) {
         let settingsPage = page == .settings
-        toolbarTitle.edgeInsets = .init(top: 0, left: settingsPage ? 17 : 11, bottom: 0, right: 0)
+        let padding: CGFloat = settingsPage ? 17 : 11
+        if toolbarTitle.edgeInsets.left != padding {
+            toolbarTitle.edgeInsets = .init(top: 0, left: padding, bottom: 0, right: 0)
+        }
         heading.show(page.title, hint: page.processList ? tr("Hold Control to freeze the list", "按住 Control 冻结列表") : nil)
         matchCount.show("")
         state.show("")
-        line.isHidden = settingsPage
-        notice.isHidden = page != .history && page != .startup
-        clear.isHidden = page != .history
-        clear.title = tr("Clear History…", "清除历史记录…")
-        banner.alignment = page == .startup ? .right : .left
-        banner.show("")
+        if line.isHidden != settingsPage { line.isHidden = settingsPage }
+        let hidden = page != .history && page != .startup
+        if notice.isHidden != hidden { notice.isHidden = hidden }
+        if !hidden {
+            clear.isHidden = page != .history
+            if page == .history { clear.title = tr("Clear History…", "清除历史记录…") }
+            banner.alignment = page == .startup ? .right : .left
+            banner.show("")
+        }
         showError(nil)
         let next: NSView
         if let settings { next = settings }
         else if page == .performance { next = performance }
-        else { next = table; table.configure(page) }
+        else {
+            if let existing = tables[page] {
+                table = existing
+            } else {
+                let newTable = ActivityTable(frame: container.bounds)
+                newTable.onSelection = table.onSelection
+                newTable.onOpen = table.onOpen
+                newTable.onMenu = table.onMenu
+                tables[page] = newTable
+                table = newTable
+            }
+            next = table
+            table.configure(page)
+        }
         if next !== current {
             let previousSettings = current as? SettingsView
-            current?.removeFromSuperview()
-            next.fill(container)
+            if let previousSettings { previousSettings.removeFromSuperview() }
+            else {
+                current?.isHidden = true
+                (current as? ActivityTable)?.releaseSource()
+            }
+            if next.superview == nil { next.fill(container) }
+            next.isHidden = false
             current = next
             if let settings, let previousSettings {
                 view.layoutSubtreeIfNeeded()

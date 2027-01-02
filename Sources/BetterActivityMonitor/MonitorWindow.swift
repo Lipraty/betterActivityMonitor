@@ -17,12 +17,13 @@ final class MonitorWindow: NSWindowController, NSWindowDelegate {
     private var previousSpeed = Speed.normal
     private var modifierMonitor: Any?
     private var controlDown = false
-    private var serviceGeneration = 0
-    private var loadingJobs = false
+    private var jobLoad: Task<Void, Never>?
     private var lastJobRefresh = 0.0
     private var serviceError: String?
+    private(set) var restrictedDaemons = 0
     let searchItem = NSSearchToolbarItem(itemIdentifier: .init("Search"))
     let moreMenu = NSMenu()
+    var pageButtons: [Selector: NSButton] = [:]
     var commandItems: [Selector: NSToolbarItem] = [:]
     var menuTracking = false
     var tableFrozen: Bool { (controlDown || menuTracking) && page.processList }
@@ -101,6 +102,7 @@ final class MonitorWindow: NSWindowController, NSWindowDelegate {
 
     func stop() async throws {
         closing = true
+        jobLoad?.cancel()
         schedule?.invalidate()
         NotificationCenter.default.removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
@@ -141,9 +143,14 @@ final class MonitorWindow: NSWindowController, NSWindowDelegate {
         page = destination
         sidebar.select(page)
         window?.title = page.title
-        serviceGeneration += 1
-        loadingJobs = false
+        jobLoad?.cancel()
+        jobLoad = nil
         serviceError = nil
+        restrictedDaemons = 0
+        if latest != nil, page == .history || page == .users || page == .details {
+            if preferences.speed != .paused { requestSample() }
+            else if page == .history { showPausedHistory() }
+        }
         if page == .settings {
             let settings = SettingsView()
             settings.didChange = { [weak self] in self?.settingsChanged($0) }
@@ -154,14 +161,11 @@ final class MonitorWindow: NSWindowController, NSWindowDelegate {
             if page.usesActivityTable, !searchItem.searchField.stringValue.isEmpty {
                 pane.table.search = searchItem.searchField.stringValue
             }
-            display()
+            // Other pages omit history. Wait for its own snapshot instead of projecting a false empty list.
+            if page != .history { display() }
         }
         configureToolbar()
         if page == .startup || page == .services { loadJobs() }
-        if latest != nil, page == .history || page == .users || page == .details {
-            if preferences.speed != .paused { requestSample() }
-            else if page == .history { showPausedHistory() }
-        }
         updateActions()
     }
 
@@ -221,7 +225,8 @@ final class MonitorWindow: NSWindowController, NSWindowDelegate {
         let interval = schedule?.timeInterval ?? preferences.speed.interval ?? 1
         let baseline = reset || preferences.speed == .paused
         reset = false
-        Task {
+        // Send the request to the monitor actor before the main thread lays out the new page.
+        Task.immediate {
             do {
                 let result = try await monitor.sample(page: requested, interval: interval, reset: baseline)
                 guard !closing else { return }
@@ -271,29 +276,29 @@ final class MonitorWindow: NSWindowController, NSWindowDelegate {
                         hint: !paused && tableFrozen ? tr("Sampling continues", "仍在采样") : nil)
     }
 
-    func loadJobs() {
-        guard !loadingJobs else { return }
-        loadingJobs = true
-        let generation = serviceGeneration
+    @concurrent private static func jobRows(startup: Bool) async -> (rows: [TableRow], errors: [LaunchdError], restricted: Int) {
+        let backend = LaunchdBackend()
+        if startup {
+            let snapshot = backend.startupApps()
+            return (snapshot.apps.map(TableRow.startup), snapshot.errors, 0)
+        }
+        let snapshot = backend.services()
+        return (snapshot.jobs.map(TableRow.service), snapshot.errors, snapshot.restrictedCount)
+    }
+
+    private func loadJobs() {
+        guard jobLoad == nil, !closing else { return }
         let startup = page == .startup
         lastJobRefresh = monotonicSeconds()
-        Task {
-            let errors: [LaunchdError]
-            if startup {
-                let snapshot = await Task.detached(priority: .utility) { LaunchdBackend().startupApps() }.value
-                guard serviceGeneration == generation, !closing else { return }
-                pane.table.update(records: snapshot.apps.map(TableRow.startup))
-                errors = snapshot.errors
-            } else {
-                let snapshot = await Task.detached(priority: .utility) { LaunchdBackend().services() }.value
-                guard serviceGeneration == generation, !closing else { return }
-                pane.table.update(records: snapshot.jobs.map(TableRow.service))
-                errors = snapshot.errors
-            }
-            serviceError = errors.first.map { "\(errors.count) · \($0.localizedDescription)" }
-            loadingJobs = false
+        jobLoad = Task.immediate(priority: .utility) { [weak self] in
+            guard !Task.isCancelled else { return }
+            let result = await Self.jobRows(startup: startup)
+            guard let self, !Task.isCancelled else { return }
+            jobLoad = nil
+            restrictedDaemons = result.restricted
+            serviceError = result.errors.first.map { "\(result.errors.count) · \($0.localizedDescription)" }
+            pane.table.update(records: result.rows)
             display()
-            updateActions()
         }
     }
 }

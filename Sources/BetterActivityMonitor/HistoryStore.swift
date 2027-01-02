@@ -43,7 +43,7 @@ struct HistoryStoreError: Error, LocalizedError, Sendable {
 final class HistoryStore {
     private let database: HistoryDatabase
     private var entries: [String: HistoryEntry] = [:]
-    private var dirtyKeys: Set<String> = []
+    private var pending: [HistoryEntry] = []
     private(set) var since: Date
 
     init(url: URL) throws {
@@ -55,18 +55,23 @@ final class HistoryStore {
     }
 
     func record(_ delta: UsageDelta) {
-        if var entry = entries[delta.key] {
-            entry.append(delta)
-            entries[delta.key] = entry
+        let entry: HistoryEntry
+        if let existing = entries[delta.key] {
+            existing.append(delta)
+            entry = existing
         } else {
-            entries[delta.key] = HistoryEntry(delta)
+            entry = HistoryEntry(delta)
+            entries[delta.key] = entry
         }
-        dirtyKeys.insert(delta.key)
+        if !entry.dirty {
+            entry.dirty = true
+            pending.append(entry)
+        }
     }
 
     /// Writes each changed key once, atomically. Failed writes remain dirty.
     func flush() throws {
-        guard !dirtyKeys.isEmpty else { return }
+        guard !pending.isEmpty else { return }
         try database.transaction {
             let statement = try database.prepare("""
                 INSERT INTO bam_history_items (
@@ -85,9 +90,7 @@ final class HistoryStore {
                     write_total = excluded.write_total, write_state = excluded.write_state,
                     write_missing = excluded.write_missing
                 """)
-            for key in dirtyKeys {
-                // A key is dirty only while its in-memory entry exists.
-                let entry = entries[key]!
+            for entry in pending {
                 try statement.bind(entry.key, at: 1)
                 try statement.bind(entry.name, at: 2)
                 try statement.bind(entry.path, at: 3)
@@ -106,7 +109,8 @@ final class HistoryStore {
                 try statement.reset()
             }
         }
-        dirtyKeys.removeAll(keepingCapacity: true)
+        for entry in pending { entry.dirty = false }
+        pending.removeAll(keepingCapacity: true)
     }
 
     /// Includes all buffered records without querying the database.
@@ -127,7 +131,7 @@ final class HistoryStore {
             }
         }
         entries.removeAll()
-        dirtyKeys.removeAll()
+        pending.removeAll()
         since = newSince
     }
 
@@ -217,7 +221,8 @@ final class HistoryStore {
     }
 }
 
-private struct HistoryEntry {
+private final class HistoryEntry {
+    var dirty = false
     let key: String
     var name: String
     var path: String?
@@ -250,7 +255,7 @@ private struct HistoryEntry {
         self.write = write
     }
 
-    mutating func append(_ delta: UsageDelta) {
+    func append(_ delta: UsageDelta) {
         if delta.seen >= seen {
             name = delta.name
             path = delta.path

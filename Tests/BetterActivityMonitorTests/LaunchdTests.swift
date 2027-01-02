@@ -2,6 +2,22 @@ import Foundation
 import Testing
 @testable import BetterActivityMonitor
 
+@Test func emptyLaunchdPlaceholdersAreNotJobs() throws {
+    let url = URL(fileURLWithPath: "/example/placeholder.plist")
+    for format in [PropertyListSerialization.PropertyListFormat.xml, .binary] {
+        let data = try PropertyListSerialization.data(fromPropertyList: [String: String](), format: format, options: 0)
+        for source in [LaunchdSource.userAgent, .globalAgent, .globalDaemon] {
+            #expect(try LaunchdConfiguration.parse(data, url: url, source: source) == nil)
+        }
+    }
+    for invalid in [["Program": "/bin/example"], ["Label": ""], ["Label": "bad\nlabel"]] {
+        let data = try PropertyListSerialization.data(fromPropertyList: invalid, format: .xml, options: 0)
+        #expect(throws: LaunchdError.self) {
+            try LaunchdConfiguration.parse(data, url: url, source: .userAgent)
+        }
+    }
+}
+
 @Test func launchdScopedTableKeepsPIDAndNativeExitStates() throws {
     // The table contains PID, last exit, and label; endpoints below it are not jobs.
     let snapshot = """

@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 import Testing
@@ -52,6 +53,148 @@ import Testing
     #expect(project().map { $0.id } == [.section(.apps)])
 }
 
+@Test @MainActor func tableSearchPreservesLocalizedMatchesAndPIDSubstrings() {
+    let labels = ["Agent.Browser", "café", "监视器", "a\0b", "helper", "straße"]
+    let jobs = labels.enumerated().map { index, label in
+        TableRow.service(LaunchdJob(label: label, domain: .system, pid: .available(Int32(8100 + index)),
+            lastExit: .unavailable(.notApplicable), state: .running, source: nil,
+            program: "/bin/worker", plistURL: nil, canStart: false))
+    }
+    var projection = TableProjection()
+    for query in ["BROWser", ".b", "cafe", "fé", "监视", "b", "strasse", "810", "102", "BIN/W", "system", "absent"] {
+        projection.query = query
+        let expected = labels.enumerated().compactMap { index, label in
+            let matches = label.localizedStandardContains(query) || "/bin/worker".localizedStandardContains(query)
+                || String(8100 + index).contains(query) || "system".contains(query)
+            return matches ? label : nil
+        }
+        #expect(projection.rows(jobs).map { $0.name }.sorted() == expected.sorted())
+    }
+}
+
+@Test @MainActor func revisitingServicesKeepsColumnWidthsButResetsSearchAndSelection() throws {
+    _ = NSApplication.shared
+    let pane = DetailPane()
+    pane.view.frame = NSRect(x: 0, y: 0, width: 960, height: 560)
+    pane.present(.services)
+    func list() throws -> NSTableView {
+        let scroll = try #require(pane.table.subviews.compactMap { $0 as? NSScrollView }.first)
+        return try #require(scroll.documentView as? NSTableView)
+    }
+    func service(_ name: String) -> TableRow {
+        .service(LaunchdJob(label: name, domain: .system, pid: .unavailable(.notApplicable),
+                           lastExit: .unavailable(.notApplicable), state: .stopped, source: nil,
+                           program: nil, plistURL: nil, canStart: false))
+    }
+    let old = service("old")
+    pane.table.update(records: [old])
+    pane.table.search = "old"
+    pane.table.select(old.id)
+    #expect(pane.table.selected?.id == old.id)
+    let path = NSUserInterfaceItemIdentifier(Column.path.rawValue)
+    let column = try #require(try list().tableColumn(withIdentifier: path))
+    column.width = 285
+
+    pane.present(.details)
+    pane.present(.services)
+    #expect(try list().tableColumn(withIdentifier: path)?.width == 285)
+    #expect(pane.table.search.isEmpty)
+    #expect(pane.table.selected == nil)
+    pane.table.search = "new"
+    pane.table.update(records: [old, service("new")])
+    #expect(pane.table.rows.map { $0.name } == ["new"])
+    #expect(pane.table.selected == nil)
+}
+
+@Test @MainActor func tableValuesFollowColumnsAndExposeUpdatedReadings() throws {
+    _ = NSApplication.shared
+    let pane = DetailPane()
+    let window = NSWindow(contentViewController: pane)
+    window.setContentSize(NSSize(width: 960, height: 400))
+    pane.present(.services)
+    let scroll = try #require(pane.table.subviews.compactMap { $0 as? NSScrollView }.first)
+    let list = try #require(scroll.documentView as? NSTableView)
+    func display(_ pid: Metric<Int32>) {
+        let jobs = (0..<40).map { i in
+            TableRow.service(LaunchdJob(label: "example.\(i)", domain: .system, pid: pid,
+                                        lastExit: .unavailable(.notApplicable), state: .running, source: nil,
+                                        program: "/bin/example", plistURL: nil, canStart: false))
+        }
+        pane.table.update(records: jobs)
+        window.contentView?.superview?.layoutSubtreeIfNeeded()
+    }
+    display(.unavailable(.permissionDenied))
+    #expect(list.visibleRect.minY + scroll.contentView.contentInsets.top <= list.rect(ofRow: 0).minY)
+    let id = NSUserInterfaceItemIdentifier(Column.pid.rawValue)
+    let index = list.column(withIdentifier: id)
+    let before = try #require(list.view(atColumn: index, row: 0, makeIfNecessary: false))
+    #expect(before.accessibilityValue() as? String == "—")
+    #expect(before.accessibilityHelp() == MetricAvailability.permissionDenied.explanation)
+    list.tableColumns[index].width = 96
+    list.moveColumn(index, toColumn: 3)
+    display(.available(1234))
+    let after = try #require(list.view(atColumn: 3, row: 0, makeIfNecessary: false))
+    #expect(list.convert(after.bounds, from: after) == list.frameOfCell(atColumn: 3, row: 0))
+    #expect(after.accessibilityLabel() == "PID")
+    #expect(after.accessibilityValue() as? String == "1234")
+    #expect(after.toolTip == nil)
+}
+
+@Test @MainActor func serviceRowsDrawNewValuesBeforeAccessibilityRequests() throws {
+    _ = NSApplication.shared
+    let pane = DetailPane()
+    let window = NSWindow(contentViewController: pane)
+    window.setContentSize(NSSize(width: 960, height: 400))
+    pane.present(.services)
+    let scroll = try #require(pane.table.subviews.compactMap { $0 as? NSScrollView }.first)
+    let list = try #require(scroll.documentView as? NSTableView)
+    let index = list.column(withIdentifier: .init(Column.pid.rawValue))
+
+    func render(_ pid: Int32) throws -> Data {
+        let job = LaunchdJob(label: "example.agent", domain: .system, pid: .available(pid),
+                             lastExit: .unavailable(.notApplicable), state: .running, source: nil,
+                             program: nil, plistURL: nil, canStart: false)
+        pane.table.update(records: [.service(job)])
+        window.contentView?.superview?.layoutSubtreeIfNeeded()
+        let rect = list.frameOfCell(atColumn: index, row: 0)
+        let image = try #require(list.bitmapImageRepForCachingDisplay(in: rect))
+        list.cacheDisplay(in: rect, to: image)
+        return try #require(image.representation(using: .png, properties: [:]))
+    }
+
+    let first = try render(1)
+    let second = try render(8822)
+    #expect(first != second)
+    let row = try #require(list.rowView(atRow: 0, makeIfNecessary: false))
+    let values = try #require(row.accessibilityChildren()).compactMap { ($0 as? NSView)?.accessibilityValue() as? String }
+    #expect(values.contains("example.agent"))
+    #expect(values.contains("8822"))
+    let pid = try #require(list.view(atColumn: index, row: 0, makeIfNecessary: false))
+    _ = try render(345)
+    #expect(pid.accessibilityValue() as? String == "345")
+}
+
+@Test @MainActor func pageActionsTrackTheVisiblePageAndOverflowMenu() throws {
+    _ = NSApplication.shared
+    let controller = MonitorWindow(saveFrame: false)
+    let window = try #require(controller.window)
+    window.setContentSize(NSSize(width: 980, height: 740))
+    for (page, count) in [(Page.processes, 1), (.performance, 0), (.startup, 2), (.users, 1), (.services, 3), (.details, 1)] {
+        controller.navigate(to: page)
+        window.contentView?.superview?.layoutSubtreeIfNeeded()
+        let group = try #require(window.toolbar?.items.first { $0.itemIdentifier.rawValue == "PageCommands" })
+        let stack = try #require(group.view as? NSStackView)
+        let buttons = stack.arrangedSubviews.compactMap { $0 as? NSButton }.filter { !$0.isHidden }
+        let menu = try #require(group.menuFormRepresentation?.submenu).items.filter { !$0.isHidden }
+        #expect(group.isHidden == (count == 0))
+        #expect(buttons.count == count)
+        #expect(buttons.allSatisfy { $0.isEnabled == (page == .users) })
+        #expect(buttons.map(\.action) == menu.map(\.action))
+        #expect(buttons.map(\.isEnabled) == menu.map(\.isEnabled))
+        if count > 0 { #expect(stack.frame.width < CGFloat(count + 1) * 32) }
+    }
+}
+
 @Test func rejectsReusedPIDBeforeControllingOwnedChild() throws {
     let child = Process()
     child.executableURL = URL(fileURLWithPath: "/bin/sleep")
@@ -94,10 +237,18 @@ import Testing
 
 @Test func countersDoNotWrapOrLoseZero() {
     var raw = rusage_info_v6()
+    raw.ri_user_time = 3
+    raw.ri_system_time = 5
     raw.ri_diskio_bytesread = 100
+    raw.ri_energy_nj = UInt64.max - 7
     let old = ProcessCounters(raw)
+    raw.ri_user_time += 2
+    raw.ri_system_time += 9
     raw.ri_diskio_bytesread = 1
+    raw.ri_energy_nj = UInt64.max
     let next = ProcessCounters(raw)
+    #expect(next.delta(\.cpuTicks, since: old).value == 11)
+    #expect(next.delta(\.nanojoules, since: old).value == 7)
     #expect(next.delta(\.read, since: old).availability == .temporarilyUnavailable)
     #expect(next.delta(\.written, since: old).value == 0)
     #expect(next.delta(\.written, since: nil).availability == .temporarilyUnavailable)

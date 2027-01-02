@@ -7,14 +7,8 @@ private extension NSToolbarItem.Identifier {
     static let refresh = Self("Refresh")
     static let heading = Self("Heading")
     static let newTask = Self("NewTask")
-    static let endTask = Self("EndTask")
     static let info = Self("Info")
-    static let enable = Self("Enable")
-    static let disable = Self("Disable")
-    static let users = Self("Users")
-    static let startJob = Self("StartJob")
-    static let stopJob = Self("StopJob")
-    static let restartJob = Self("RestartJob")
+    static let commands = Self("PageCommands")
     static let more = Self("More")
 }
 
@@ -79,7 +73,7 @@ extension MonitorWindow: NSToolbarDelegate, NSSearchFieldDelegate {
     }
 
     func configureToolbar() {
-        searchItem.searchField.placeholderString = switch page {
+        let placeholder = switch page {
         case .processes, .users, .details: tr("Search by name, user, or PID", "搜索名称、用户或 PID")
         case .services: tr("Search by label, domain, or PID", "搜索服务标签、域或 PID")
         case .startup: tr("Search by name or label", "搜索名称或启动代理标签")
@@ -87,9 +81,10 @@ extension MonitorWindow: NSToolbarDelegate, NSSearchFieldDelegate {
         case .performance: tr("Search resources and devices", "搜索资源和设备")
         case .settings: tr("Search settings", "搜索设置")
         }
+        if searchItem.searchField.placeholderString != placeholder { searchItem.searchField.placeholderString = placeholder }
         if let toolbar = window?.toolbar {
-            // Diff only the page actions. Keep the search field, its editor and the sidebar attached.
-            toolbar.itemIdentifiers = toolbarDefaultItemIdentifiers(toolbar)
+            let ids = toolbarDefaultItemIdentifiers(toolbar)
+            if toolbar.itemIdentifiers != ids { toolbar.itemIdentifiers = ids }
         } else {
             searchItem.searchField.delegate = self
             // AppKit grows the field when space permits, but enforces this width on focus.
@@ -104,6 +99,67 @@ extension MonitorWindow: NSToolbarDelegate, NSSearchFieldDelegate {
             toolbar.delegate = self
             window?.toolbar = toolbar
         }
+        updatePageCommands()
+    }
+
+    private func updatePageCommands() {
+        guard let item = window?.toolbar?.items.first(where: { $0.itemIdentifier == .commands }) else { return }
+        if let info = window?.toolbar?.items.first(where: { $0.itemIdentifier == .info }) {
+            let visible = page == .processes || page == .details || page == .startup
+            if info.isHidden == visible { info.isHidden = !visible }
+        }
+        let actions: [Selector] = switch page {
+        case .processes, .details: [#selector(endProcess)]
+        case .startup: [#selector(enableAgent), #selector(disableAgent)]
+        case .users: [#selector(manageUsers)]
+        case .services: [#selector(startJob), #selector(stopJob), #selector(restartJob)]
+        default: []
+        }
+        for button in pageButtons.values {
+            guard let action = button.action else { continue }
+            let hidden = !actions.contains(action)
+            if button.isHidden != hidden { button.isHidden = hidden }
+        }
+        if item.isHidden != actions.isEmpty { item.isHidden = actions.isEmpty }
+    }
+
+    // Update one native toolbar group instead of animating each command in and out.
+    private func pageCommands() -> NSToolbarItem {
+        let item = NSToolbarItem(itemIdentifier: .commands)
+        item.label = tr("Actions", "操作")
+        item.autovalidates = false
+        let stack = NSStackView()
+        stack.spacing = 2
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let overflow = NSMenuItem(title: item.label, action: nil, keyEquivalent: "")
+        overflow.submenu = menu
+        item.menuFormRepresentation = overflow
+        func add(_ title: String, _ symbol: String, _ action: Selector) {
+            let button = NSButton(title: title, target: self, action: action)
+            button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+            button.imagePosition = .imageOnly
+            button.bezelStyle = .toolbar
+            button.setAccessibilityLabel(title)
+            button.toolTip = title
+            button.isHidden = true
+            button.widthAnchor.constraint(equalToConstant: 32).isActive = true
+            stack.addArrangedSubview(button)
+            let entry = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
+            entry.target = self
+            entry.bind(.hidden, to: button, withKeyPath: #keyPath(NSView.isHidden))
+            entry.bind(.enabled, to: button, withKeyPath: #keyPath(NSControl.isEnabled))
+            pageButtons[action] = button
+        }
+        add(tr("End Task", "结束任务"), "xmark.octagon", #selector(endProcess))
+        add(tr("Enable", "启用"), "checkmark.circle", #selector(enableAgent))
+        add(tr("Disable", "禁用"), "nosign", #selector(disableAgent))
+        add(tr("Users & Groups", "用户与群组"), "person.2", #selector(manageUsers))
+        add(tr("Start", "启动"), "play", #selector(startJob))
+        add(tr("Stop", "停止"), "stop", #selector(stopJob))
+        add(tr("Restart", "重启"), "arrow.clockwise.circle", #selector(restartJob))
+        item.view = stack
+        return item
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -111,14 +167,7 @@ extension MonitorWindow: NSToolbarDelegate, NSSearchFieldDelegate {
             ? [.navigation] : [.flexibleSpace, .navigation, .divider]
         ids += [.heading, .flexibleSpace, searchItem.itemIdentifier, .flexibleSpace]
         guard page != .settings else { return ids }
-        ids.append(.newTask)
-        switch page {
-        case .processes, .details: ids += [.endTask, .info]
-        case .startup: ids += [.enable, .disable, .info]
-        case .users: ids.append(.users)
-        case .services: ids += [.startJob, .stopJob, .restartJob]
-        default: break
-        }
+        ids += [.newTask, .commands, .info]
         ids += [.more, .space, .pause, .refresh]
         return ids
     }
@@ -129,6 +178,7 @@ extension MonitorWindow: NSToolbarDelegate, NSSearchFieldDelegate {
 
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
                  willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        if id == .commands { return pageCommands() }
         if id == .divider {
             return NSTrackingSeparatorToolbarItem(identifier: id, splitView: split.splitView, dividerIndex: 0)
         }
@@ -154,14 +204,7 @@ extension MonitorWindow: NSToolbarDelegate, NSSearchFieldDelegate {
         switch id {
         case .navigation: spec = (tr("Toggle Sidebar", "切换侧边栏"), "sidebar.left", #selector(toggleNavigation))
         case .newTask: spec = (tr("Run New Task", "运行新任务"), "plus", #selector(newTask))
-        case .endTask: spec = (tr("End Task", "结束任务"), "xmark.octagon", #selector(endProcess))
         case .info: spec = (tr("Get Info", "显示简介"), "info.circle", #selector(inspect))
-        case .enable: spec = (tr("Enable", "启用"), "checkmark.circle", #selector(enableAgent))
-        case .disable: spec = (tr("Disable", "禁用"), "nosign", #selector(disableAgent))
-        case .users: spec = (tr("Users & Groups", "用户与群组"), "person.2", #selector(manageUsers))
-        case .startJob: spec = (tr("Start", "启动"), "play", #selector(startJob))
-        case .stopJob: spec = (tr("Stop", "停止"), "stop", #selector(stopJob))
-        case .restartJob: spec = (tr("Restart", "重启"), "arrow.clockwise.circle", #selector(restartJob))
         case .pause: spec = (tr("Pause", "暂停"), "pause", #selector(togglePause))
         case .refresh: spec = (tr("Refresh", "刷新"), "arrow.clockwise", #selector(refresh))
         default: return nil
@@ -200,7 +243,10 @@ extension MonitorWindow: NSToolbarDelegate, NSSearchFieldDelegate {
         let collapsed = split.splitViewItems[0].isCollapsed
         guard sidebar.view.isHidden != collapsed else { return }
         sidebar.view.isHidden = collapsed
-        if let toolbar = window?.toolbar { toolbar.itemIdentifiers = toolbarDefaultItemIdentifiers(toolbar) }
+        if let toolbar = window?.toolbar {
+            toolbar.itemIdentifiers = toolbarDefaultItemIdentifiers(toolbar)
+            updatePageCommands()
+        }
     }
 
     @objc func toggleNavigation() {
@@ -219,7 +265,7 @@ extension MonitorWindow: NSToolbarDelegate, NSSearchFieldDelegate {
 
     func updateActions() {
         let selected = page.usesActivityTable ? pane.table.selected : nil
-        commandItems[#selector(endProcess)]?.isEnabled = selected?.process?.metadata.canControl == true
+        pageButtons[#selector(endProcess)]?.isEnabled = selected?.process?.metadata.canControl == true
         commandItems[#selector(inspect)]?.isEnabled = selected != nil
         if let item = commandItems[#selector(togglePause)] {
             let paused = preferences.speed == .paused
@@ -233,14 +279,14 @@ extension MonitorWindow: NSToolbarDelegate, NSSearchFieldDelegate {
         if page == .startup {
             var enabled: Bool?
             if case .startup(let app) = selected, app.canToggle { enabled = app.enabled.value }
-            commandItems[#selector(enableAgent)]?.isEnabled = enabled == false
-            commandItems[#selector(disableAgent)]?.isEnabled = enabled == true
+            pageButtons[#selector(enableAgent)]?.isEnabled = enabled == false
+            pageButtons[#selector(disableAgent)]?.isEnabled = enabled == true
         } else if page == .services {
             var service: LaunchdJob?
             if case .service(let job) = selected { service = job }
-            commandItems[#selector(startJob)]?.isEnabled = service?.canStart == true && service?.canStop == false
-            commandItems[#selector(stopJob)]?.isEnabled = service?.canStop == true
-            commandItems[#selector(restartJob)]?.isEnabled = service?.canRestart == true
+            pageButtons[#selector(startJob)]?.isEnabled = service?.canStart == true && service?.canStop == false
+            pageButtons[#selector(stopJob)]?.isEnabled = service?.canStop == true
+            pageButtons[#selector(restartJob)]?.isEnabled = service?.canRestart == true
         } else if page == .history {
             pane.clear.isEnabled = latest?.since != nil
         }
@@ -249,7 +295,12 @@ extension MonitorWindow: NSToolbarDelegate, NSSearchFieldDelegate {
             if !table.search.isEmpty {
                 pane.matchCount.show("\(table.matchedCount) / \(table.totalCount)")
             } else if page == .services {
-                pane.matchCount.show("\(table.totalCount) · launchd", hint: tr("System and Apple jobs are read-only.", "系统和 Apple 作业为只读。"))
+                var hint = tr("System and Apple jobs are read-only.", "系统和 Apple 作业为只读。")
+                if restrictedDaemons > 0 {
+                    hint += tr(" macOS restricted access to \(restrictedDaemons) daemon configurations.",
+                               " macOS 限制了对 \(restrictedDaemons) 个守护进程配置的访问。")
+                }
+                pane.matchCount.show("\(table.totalCount) · launchd", hint: hint)
             } else if page == .processes || page == .details {
                 pane.matchCount.show(String(table.totalCount), hint: tr("Total processes", "进程总数"))
             } else { pane.matchCount.show("") }
