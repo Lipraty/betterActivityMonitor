@@ -53,6 +53,7 @@ final class ProcessMetadata: Sendable {
     let bundle: String?
     let displayName: String
     let sortName: String
+    let searchText: String
     let groupKey: String
     let tier: ProcessTier
     let architecture: String
@@ -69,6 +70,10 @@ final class ProcessMetadata: Sendable {
         name = file ?? command
         sortName = name.lowercased()
         displayName = app?.name ?? name
+        searchText = [displayName, name, executable, String(id.pid), account.name, account.fullName]
+            .compactMap { $0 }
+            .joined(separator: "\0")
+            .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
         groupKey = bundle ?? executable ?? "\(account.uid):\(command)"
         if id.pid <= 1 || account.uid == 0 || account.name.hasPrefix("_") ||
             executable?.hasPrefix("/System/Library/") == true || executable?.hasPrefix("/usr/libexec/") == true {
@@ -133,6 +138,15 @@ struct ProcessCounters {
         guard let old, self[keyPath: key] >= old[keyPath: key] else { return .unavailable(.temporarilyUnavailable) }
         return .available(self[keyPath: key] - old[keyPath: key])
     }
+}
+
+func processStartNanoseconds(sec: Int64, usec: Int64) -> UInt64 {
+    guard sec >= 0, usec >= 0 else { return 0 }
+    let (secNS, secOverflow) = UInt64(sec).multipliedReportingOverflow(by: 1_000_000_000)
+    let (usecNS, usecOverflow) = UInt64(usec).multipliedReportingOverflow(by: 1_000)
+    guard !secOverflow, !usecOverflow else { return 0 }
+    let (total, sumOverflow) = secNS.addingReportingOverflow(usecNS)
+    return sumOverflow ? 0 : total
 }
 
 func processUsage(_ pid: pid_t) -> Metric<rusage_info_v6> {
@@ -203,8 +217,9 @@ final class ProcessSampler {
         guard proc_pidinfo(id.pid, PROC_PIDTASKALLINFO, 0, &info, size) == size else {
             return .unavailable(.failure(errno))
         }
-        let start = info.pbsd.pbi_start_tvsec * 1_000_000_000 + info.pbsd.pbi_start_tvusec * 1_000
-        guard start == id.startNS else { return .unavailable(.collectionFailed) }
+        let start = processStartNanoseconds(sec: Int64(bitPattern: info.pbsd.pbi_start_tvsec),
+                                            usec: Int64(bitPattern: info.pbsd.pbi_start_tvusec))
+        guard start > 0, start == id.startNS else { return .unavailable(.collectionFailed) }
         return .available(info.ptinfo.pti_threadnum)
     }
 
@@ -216,11 +231,17 @@ final class ProcessSampler {
             let bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &descriptors, size)
             if bytes < 0 || (bytes == 0 && errno != 0) { return .unavailable(.failure(errno)) }
             if bytes < size { return .available(Int(bytes) / stride) }
-            descriptors = Array(repeating: .init(), count: descriptors.count * 2)
+            // Probe kernel FD-table capacity once to avoid repeated doubling syscalls.
+            let needed = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+            let nextCount = max(descriptors.count * 2, needed > 0 ? Int(needed) / stride + 64 : descriptors.count * 2)
+            descriptors = Array(repeating: .init(), count: nextCount)
         }
     }
 
     func sample(elapsed: Double?, details: Bool, record: ((UsageDelta) -> Void)? = nil) throws -> [ProcessSample] {
+        if !details, descriptors.count > 128 {
+            descriptors = [proc_fdinfo](repeating: .init(), count: 128)
+        }
         let count = try readProcessList()
         var result = [ProcessSample]()
         result.reserveCapacity(count)
@@ -236,7 +257,7 @@ final class ProcessSampler {
             let bsd = processes[index]
             let pid = bsd.kp_proc.p_pid
             let start = bsd.kp_proc.p_un.__p_starttime
-            let startNS = UInt64(start.tv_sec) * 1_000_000_000 + UInt64(start.tv_usec) * 1_000
+            let startNS = processStartNanoseconds(sec: Int64(start.tv_sec), usec: Int64(start.tv_usec))
             let uid = bsd.kp_eproc.e_ucred.cr_uid
             let raw: Metric<rusage_info_v6> = uid == userID || userID == 0 ? processUsage(pid) : .unavailable(.permissionDenied)
             let id = ProcessID(pid: pid, startNS: startNS, image: raw.value.map { UUID(uuid: $0.ri_uuid) })

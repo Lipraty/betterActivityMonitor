@@ -132,6 +132,10 @@ final class PerformanceView: NSView {
             }
             detail(tr("Physical cores", "物理核心"), c.physicalCores, String.init)
             detail(tr("Logical processors", "逻辑处理器"), c.logicalCores, String.init)
+            if !c.coreTiers.isEmpty {
+                let layout = c.coreTiers.map { "\($0.cores.count) \($0.shortTitle)" }.joined(separator: " + ")
+                detail(tr("Core layout", "核心组成"), .available(layout)) { $0 }
+            }
             detail(tr("Virtualization", "虚拟化"), c.virtualizationSupported) { $0 ? tr("Supported", "支持") : tr("Unsupported", "不支持") }
             detail(tr("L1 cache", "一级缓存"), c.l1Bytes, Format.bytes)
             detail(tr("L2 cache", "二级缓存"), c.l2Bytes, Format.bytes)
@@ -231,6 +235,12 @@ final class PerformanceView: NSView {
             }
             key(0, tr("Utilization", "使用率"), gpu.percent, Format.percent)
             key(2, memory, gpu.usedBytes, Format.bytes)
+            if gpu.isUnified, gpu.allocatedBytes.value != nil {
+                key(3, tr("Allocated memory", "已分配统一内存"), gpu.allocatedBytes, Format.bytes,
+                    hint: tr("Unified memory reserved by the GPU driver, including active and cached allocations.",
+                             "GPU 驱动已预留分配的统一内存总量（含活跃与缓存分配）。"))
+            }
+            if gpu.coreCount.value != nil { detail(tr("GPU cores", "GPU 核心"), gpu.coreCount, String.init) }
             detail(tr("Renderer", "渲染器"), gpu.rendererPercent, Format.percent)
             detail(tr("Tiler", "分块器"), gpu.tilerPercent, Format.percent)
             if !gpu.isUnified { detail(tr("Video memory", "显存"), gpu.totalBytes, Format.bytes) }

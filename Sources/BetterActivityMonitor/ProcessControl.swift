@@ -34,8 +34,12 @@ enum ProcessControl {
         var info = proc_bsdinfo()
         let size = Int32(MemoryLayout<proc_bsdinfo>.stride)
         guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
-              info.pbi_pid == pid, info.pbi_uid == geteuid(),
-              info.pbi_start_tvsec * 1_000_000_000 + info.pbi_start_tvusec * 1_000 == target.startNS,
+              info.pbi_pid == pid, info.pbi_uid == geteuid() else {
+            throw ProcessControlError.stale(pid)
+        }
+        let startNS = processStartNanoseconds(sec: Int64(bitPattern: info.pbi_start_tvsec),
+                                              usec: Int64(bitPattern: info.pbi_start_tvusec))
+        guard startNS > 0, startNS == target.startNS,
               let usage = processUsage(pid).value, UUID(uuid: usage.ri_uuid) == image else {
             throw ProcessControlError.stale(pid)
         }

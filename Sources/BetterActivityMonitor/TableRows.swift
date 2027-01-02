@@ -7,7 +7,8 @@ enum Column: String {
     @MainActor static func all(for page: Page) -> [Self] {
         switch page {
         case .processes, .users:
-            [.name, .status, .cpu, .memory, .disk, .network] +
+            [.name, .status, .cpu, .memory, .disk] +
+                (Preferences.shared[.networkColumn] == 1 ? [.network] : []) +
                 (page == .processes && Preferences.shared[.gpuColumn] == 1 ? [.gpu] : []) +
                 (page == .processes && Preferences.shared[.powerColumn] == 1 ? [.power] : [])
         case .details: [.name, .pid, .status, .user, .cpu, .memory, .threads, .files, .nice, .architecture, .path, .cpuTime, .read, .write, .power, .parent]
@@ -58,7 +59,7 @@ enum Column: String {
         case .name: page == .details ? 172 : 200
         case .pid, .parent: 58
         case .nice: 50
-        case .cpu, .gpu: page == .details ? 60 : 82
+        case .cpu, .gpu: page == .details ? 72 : 84
         case .memory: page == .details ? 92 : 104
         case .threads: 64
         case .files: 80
@@ -93,15 +94,21 @@ struct ProcessGroup {
         self.name = name
         self.children = children
         self.sessions = sessions
-        // A partial sum would silently present an unreadable child's usage as zero.
+        // Preserve hard unavailability (e.g. permissionDenied) so unreadable children aren't hidden as zero,
+        // while allowing newly spawned children still awaiting their first delta to avoid flickering the group to "—".
         func sum<T: AdditiveArithmetic>(_ key: KeyPath<ResourceUsage, Metric<T>>) -> Metric<T> {
             var total: T = .zero
+            var measured = 0
             for child in children {
                 let metric = child.usage[keyPath: key]
-                guard let value = metric.value else { return .unavailable(metric.availability) }
-                total += value
+                if let value = metric.value {
+                    total += value
+                    measured += 1
+                } else if metric.availability != .temporarilyUnavailable {
+                    return .unavailable(metric.availability)
+                }
             }
-            return .available(total)
+            return measured > 0 ? .available(total) : .unavailable(.temporarilyUnavailable)
         }
         usage = ResourceUsage(cpu: sum(\.cpu).map { min($0, 100) }, memory: sum(\.memory),
                               readRate: sum(\.readRate), writeRate: sum(\.writeRate), power: sum(\.power))
@@ -282,14 +289,18 @@ enum TableRow {
     }
 
     @MainActor func matches(_ query: String) -> Bool {
-        if query.isEmpty { return true }
-        if name.localizedStandardContains(query) || path?.localizedStandardContains(query) == true { return true }
+        matchesFolded(query.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil))
+    }
+
+    @MainActor func matchesFolded(_ folded: String) -> Bool {
+        if folded.isEmpty { return true }
+        if case .process(let item, _) = self {
+            return item.metadata.searchText.contains(folded)
+        }
+        if name.localizedStandardContains(folded) || path?.localizedStandardContains(folded) == true { return true }
         switch self {
-        case .process(let item, _):
-            return String(item.id.pid).contains(query) || item.metadata.account.name.localizedStandardContains(query)
-                || item.metadata.account.fullName.localizedStandardContains(query)
-        case .service(let job): return job.pid.value.map { String($0).contains(query) } == true || job.domain.specifier.contains(query)
-        case .startup(let app): return app.label.localizedStandardContains(query)
+        case .service(let job): return job.pid.value.map { String($0).contains(folded) } == true || job.domain.specifier.contains(folded)
+        case .startup(let app): return app.label.localizedStandardContains(folded)
         default: return false
         }
     }
@@ -317,8 +328,10 @@ extension HistoryItem {
     private var beforeSearch: Outline?
     private(set) var matchedCount = 0
     private(set) var totalCount = 0
+    private var foldedQuery = ""
     var query = "" {
         didSet {
+            foldedQuery = query.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
             // Expose matching children without losing the user's normal outline.
             if !query.isEmpty && oldValue.isEmpty {
                 beforeSearch = outline
@@ -383,7 +396,7 @@ extension HistoryItem {
 
     mutating func rows(_ items: [TableRow]) -> [TableRow] {
         totalCount = items.count
-        let result = ordered(query.isEmpty ? items : items.filter { $0.matches(query) })
+        let result = ordered(foldedQuery.isEmpty ? items : items.filter { $0.matchesFolded(foldedQuery) })
         matchedCount = result.count
         return result
     }
@@ -409,7 +422,7 @@ extension HistoryItem {
                 let session = sessions[user.name]?.joined(separator: ", ")
                 guard session != nil || uid == geteuid() else { continue }
                 totalCount += 1
-                let matches = query.isEmpty ? items : items.filter { TableRow.process($0, child: true).matches(query) }
+                let matches = foldedQuery.isEmpty ? items : items.filter { $0.metadata.searchText.contains(foldedQuery) }
                 guard !matches.isEmpty else { continue }
                 matchedCount += 1
                 let name = Preferences.shared[.fullNames] == 1 ? user.fullName : user.name
@@ -418,8 +431,8 @@ extension HistoryItem {
             append(users)
         } else {
             let details = page == .details
-            let filtered = query.isEmpty ? samples : samples.filter {
-                TableRow.process($0, child: details).matches(query)
+            let filtered = foldedQuery.isEmpty ? samples : samples.filter {
+                $0.metadata.searchText.contains(foldedQuery)
             }
             totalCount = samples.count
             matchedCount = filtered.count

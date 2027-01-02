@@ -75,17 +75,54 @@ struct InterfaceSample: Identifiable, Sendable {
     let receiveBytesPerSecond: Metric<Double>
     let sendBytesPerSecond: Metric<Double>
     let wifi: WiFiLink?
+    let isPhysical: Bool
+
+    init(id: String, name: String?, addresses: Metric<[String]>,
+         receiveBytesPerSecond: Metric<Double>, sendBytesPerSecond: Metric<Double>,
+         wifi: WiFiLink?, isPhysical: Bool? = nil) {
+        self.id = id
+        self.name = name
+        self.addresses = addresses
+        self.receiveBytesPerSecond = receiveBytesPerSecond
+        self.sendBytesPerSecond = sendBytesPerSecond
+        self.wifi = wifi
+        self.isPhysical = isPhysical ?? !Self.isVirtualName(id)
+    }
+
+    static func isVirtualName(_ id: String) -> Bool {
+        let prefix = id.prefix(while: { !$0.isNumber })
+        return ["utun", "ipsec", "ppp", "awdl", "llw", "anpi", "anri", "nan", "ap",
+                "bridge", "vmenet", "gif", "stf", "lo", "feth", "pktap", "iptap"].contains(prefix)
+    }
 }
 
 struct GPUSample: Sendable {
     let model: Metric<String>
+    let coreCount: Metric<Int>
     let percent: Metric<Double>
     let rendererPercent: Metric<Double>
     let tilerPercent: Metric<Double>
     let usedBytes: Metric<UInt64>
+    /// Reserved unified memory allocation on Apple silicon; not applicable to discrete VRAM.
+    let allocatedBytes: Metric<UInt64>
     /// Dedicated memory capacity; not applicable to a unified memory GPU.
     let totalBytes: Metric<UInt64>
     let isUnified: Bool
+
+    init(model: Metric<String>, coreCount: Metric<Int> = .unavailable(.unsupported),
+         percent: Metric<Double>, rendererPercent: Metric<Double>, tilerPercent: Metric<Double>,
+         usedBytes: Metric<UInt64>, allocatedBytes: Metric<UInt64> = .unavailable(.notApplicable),
+         totalBytes: Metric<UInt64>, isUnified: Bool) {
+        self.model = model
+        self.coreCount = coreCount
+        self.percent = percent
+        self.rendererPercent = rendererPercent
+        self.tilerPercent = tilerPercent
+        self.usedBytes = usedBytes
+        self.allocatedBytes = allocatedBytes
+        self.totalBytes = totalBytes
+        self.isUnified = isUnified
+    }
 }
 
 /// The sampling actor owns this instance and the baselines for its previous frame.
@@ -124,14 +161,20 @@ final class SystemSampler {
         return SystemSample(
             cpu: cpu, memory: memory,
             disks: disks.value ?? [], interfaces: interfaces.value ?? [], gpu: hardware.gpu(),
-            diskReadBytesPerSecond: disks.flatMap { sum($0, \.readBytesPerSecond) },
-            diskWriteBytesPerSecond: disks.flatMap { sum($0, \.writeBytesPerSecond) },
-            networkReceiveBytesPerSecond: interfaces.flatMap { sum($0, \.receiveBytesPerSecond) },
-            networkSendBytesPerSecond: interfaces.flatMap { sum($0, \.sendBytesPerSecond) }
+            diskReadBytesPerSecond: disks.flatMap { Self.sum($0, \.readBytesPerSecond) },
+            diskWriteBytesPerSecond: disks.flatMap { Self.sum($0, \.writeBytesPerSecond) },
+            networkReceiveBytesPerSecond: interfaces.flatMap { Self.aggregateNetworkRate($0, \.receiveBytesPerSecond) },
+            networkSendBytesPerSecond: interfaces.flatMap { Self.aggregateNetworkRate($0, \.sendBytesPerSecond) }
         )
     }
 
-    private func sum<T>(_ rows: [T], _ key: KeyPath<T, Metric<Double>>) -> Metric<Double> {
+    /// Exclude virtual/tunnel interfaces when physical adapters exist so VPN traffic isn't double-counted.
+    static func aggregateNetworkRate(_ interfaces: [InterfaceSample], _ key: KeyPath<InterfaceSample, Metric<Double>>) -> Metric<Double> {
+        let physical = interfaces.filter(\.isPhysical)
+        return sum(physical.isEmpty ? interfaces : physical, key)
+    }
+
+    private static func sum<T>(_ rows: [T], _ key: KeyPath<T, Metric<Double>>) -> Metric<Double> {
         guard !rows.isEmpty else { return .unavailable(.notApplicable) }
         var total = 0.0
         for row in rows {
@@ -222,12 +265,18 @@ final class SystemSampler {
             guard stats.internal_page_count >= stats.purgeable_count else {
                 return .unavailable(.temporarilyUnavailable)
             }
-            return .available(UInt64(stats.internal_page_count - stats.purgeable_count) * pageSize)
+            return pageBytes(UInt64(stats.internal_page_count - stats.purgeable_count))
         }
-        let wired = pages.map { UInt64($0.wire_count) * pageSize }
-        let compressed = pages.map { UInt64($0.compressor_page_count) * pageSize }
+        let wired = pages.flatMap { pageBytes(UInt64($0.wire_count)) }
+        let compressed = pages.flatMap { pageBytes(UInt64($0.compressor_page_count)) }
         let used = app.flatMap { apps in
-            wired.flatMap { wire in compressed.map { min(totalMemory, apps + wire + $0) } }
+            wired.flatMap { wire in
+                compressed.map { comp in
+                    let (a, o1) = apps.addingReportingOverflow(wire)
+                    let (b, o2) = a.addingReportingOverflow(comp)
+                    return (o1 || o2) ? totalMemory : min(totalMemory, b)
+                }
+            }
         }
         let swap = swapUsage()
         let pressure = number("kern.memorystatus_vm_pressure_level").flatMap { raw -> Metric<MemoryPressure> in
@@ -242,11 +291,14 @@ final class SystemSampler {
             type: memoryHardware.type, manufacturer: memoryHardware.manufacturer,
             totalBytes: .available(totalMemory), usedBytes: used,
             appBytes: app, wiredBytes: wired, compressedBytes: compressed,
-            cachedBytes: pages.map { (UInt64($0.external_page_count) + UInt64($0.purgeable_count)) * pageSize },
-            freeBytes: pages.map { UInt64($0.free_count) * pageSize },
+            cachedBytes: pages.flatMap { stats in
+                let (count, overflow) = UInt64(stats.external_page_count).addingReportingOverflow(UInt64(stats.purgeable_count))
+                return overflow ? .unavailable(.collectionFailed) : pageBytes(count)
+            },
+            freeBytes: pages.flatMap { pageBytes(UInt64($0.free_count)) },
             availableBytes: used.map { totalMemory - $0 },
-            activeBytes: pages.map { UInt64($0.active_count) * pageSize },
-            purgeableBytes: pages.map { UInt64($0.purgeable_count) * pageSize },
+            activeBytes: pages.flatMap { pageBytes(UInt64($0.active_count)) },
+            purgeableBytes: pages.flatMap { pageBytes(UInt64($0.purgeable_count)) },
             swapUsedBytes: swap.map(\.xsu_used), swapTotalBytes: swap.map(\.xsu_total),
             percent: used.map { Double($0) * 100 / Double(totalMemory) },
             pressurePercent: number("kern.memorystatus_level").flatMap {
@@ -254,6 +306,11 @@ final class SystemSampler {
             },
             pressure: pressure
         )
+    }
+
+    private func pageBytes(_ pages: UInt64) -> Metric<UInt64> {
+        let (bytes, overflow) = pages.multipliedReportingOverflow(by: pageSize)
+        return overflow ? .unavailable(.collectionFailed) : .available(bytes)
     }
 
     private func readPages() -> Metric<vm_statistics64> {

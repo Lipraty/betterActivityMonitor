@@ -120,8 +120,9 @@ extension MonitorWindow: NSMenuDelegate {
             metric(Column.power.title, item.usage.power) { String(format: "%.3f W", $0) }
             metric(Column.path.title, item.metadata.path) { $0 }
         case .group(let group):
+            let cores = latest?.system.cpu.logicalCores.value ?? ProcessInfo.processInfo.activeProcessorCount
             add(Page.processes.title, String(group.children.count))
-            metric("CPU", group.usage.cpu, Format.percent)
+            metric("CPU", group.usage.cpu) { Format.processCPU($0, cores: cores) }
             metric(Column.memory.title, group.usage.memory, Format.bytes)
             metric(Column.disk.title, group.usage.diskRate, Format.rate)
             metric(Column.power.title, group.usage.power) { String(format: "%.3f W", $0) }

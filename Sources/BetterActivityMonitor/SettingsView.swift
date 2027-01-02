@@ -218,6 +218,9 @@ final class SettingsView: NSScrollView {
                    tr("Organize the Processes page into groups.", "在进程页面中对进程分组"), symbol: "square.stack.3d.up"),
             toggle(.memoryPercent, tr("Show memory as a percentage", "以百分比显示内存"),
                    tr("Show each process’s share of physical memory.", "显示每个进程占物理内存的百分比"), symbol: "memorychip"),
+            toggle(.cpuPerCore, tr("Show process CPU per core", "按单核比例显示进程 CPU"),
+                   tr("Use macOS Activity Monitor scale (100% = one full core) instead of total capacity.",
+                      "按 macOS 活动监视器口径显示（100% 表示跑满单个核心），而非折算为整机占比"), symbol: "cpu"),
         ])
 
         section(tr("Diagnostics & data", "诊断与数据"), [

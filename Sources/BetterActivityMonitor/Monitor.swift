@@ -26,16 +26,19 @@ struct Snapshot: Sendable {
 
 /// A single writer owns the old counters and SQLite connection. No timer or UI callback does I/O.
 actor Monitor {
+    private let historyRetrySeconds: Double
     private lazy var system = SystemSampler()
     private lazy var processes = ProcessSampler()
     private var previousTime: Double?
     private var lastFlush = 0.0
+    private var lastHistoryOpenAttempt: Double?
     private var history: HistoryStore?
     private var historyError: String?
     private let historyURL: URL?
 
-    init(historyURL: URL? = nil) {
+    init(historyURL: URL? = nil, historyRetrySeconds: Double = 30.0) {
         self.historyURL = historyURL
+        self.historyRetrySeconds = historyRetrySeconds
     }
 
     private func openHistory() throws -> HistoryStore {
@@ -54,9 +57,16 @@ actor Monitor {
     func sample(page: Page, interval: Double, reset: Bool) throws -> Snapshot {
         let start = monotonicSeconds()
         let elapsed = reset ? nil : Self.elapsed(from: previousTime, to: start, interval: interval)
-        if history == nil && historyError == nil {
-            do { history = try openHistory() } catch { historyError = error.localizedDescription }
-            lastFlush = start
+        if history == nil, lastHistoryOpenAttempt.map({ start - $0 >= historyRetrySeconds }) ?? true {
+            lastHistoryOpenAttempt = start
+            do {
+                history = try openHistory()
+                historyError = nil
+                lastHistoryOpenAttempt = nil
+                lastFlush = start
+            } catch {
+                historyError = error.localizedDescription
+            }
         }
         let rows = try processes.sample(elapsed: elapsed, details: page == .details, record: history?.record)
         let stats = system.sample(elapsed: elapsed, refreshWiFi: page == .performance)

@@ -13,6 +13,8 @@ import Testing
     \t\t0 2 org.example.failed
     \t\t0 -15 org.example.signaled
     \t\t0 (jt) org.example.nativeReason
+    \t\t27684 ? org.example.runningUnknownExit
+    \t\t0 ? org.example.stoppedUnknownExit
     \t}
     \tendpoints = {
     \t\torg.example.endpoint = { active = 1 }
@@ -20,7 +22,7 @@ import Testing
     }
     """
     let rows = try LaunchdParser.jobs(snapshot, domain: .gui(501))
-    #expect(rows.count == 6)
+    #expect(rows.count == 8)
     #expect(rows["org.example.running"]?.pid == 123)
     #expect(rows["org.example.running"]?.state == .running)
     #expect(rows["org.example.neverRan"]?.exit == nil)
@@ -29,9 +31,24 @@ import Testing
     #expect(rows["org.example.failed"]?.state == .exited(.code(2)))
     #expect(rows["org.example.signaled"]?.state == .exited(.signal(15)))
     #expect(rows["org.example.nativeReason"]?.state == .exited(.reported("(jt)")))
+    #expect(rows["org.example.runningUnknownExit"]?.pid == 27684)
+    #expect(rows["org.example.runningUnknownExit"]?.state == .running)
+    #expect(rows["org.example.runningUnknownExit"]?.exit == nil)
+    #expect(rows["org.example.stoppedUnknownExit"]?.pid == nil)
+    #expect(rows["org.example.stoppedUnknownExit"]?.state == .unknown)
     #expect(try LaunchdParser.jobs("system = {\n\tservices = {\n\t}\n}", domain: .system).isEmpty)
     #expect(throws: LaunchdError.self) { try LaunchdParser.jobs(snapshot, domain: .system) }
     #expect(throws: LaunchdError.self) { try LaunchdParser.jobs("gui/501 = {\n\tservices = {\n}", domain: .gui(501)) }
+}
+
+@Test func liveLaunchdServicesParseWithoutFormatErrors() {
+    let snapshot = LaunchdBackend().services()
+    #expect(!snapshot.jobs.isEmpty)
+    let formatErrors = snapshot.errors.filter {
+        if case .unrecognizedOutput = $0 { return true }
+        return false
+    }
+    #expect(formatErrors.isEmpty)
 }
 
 @Test func launchdStartupUsesOverridesNotRunAtLoad() throws {

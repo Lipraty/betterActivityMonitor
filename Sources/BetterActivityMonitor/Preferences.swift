@@ -62,8 +62,8 @@ enum Speed: Int, CaseIterable {
     static let shared = Preferences()
     enum Key: String, CaseIterable {
         case appearance, language, firstPage, speed, compact, heatmap, onTop, grouped, memoryPercent
-        case fullNames, historyAll, logicalCores, showKernel, hideGraphs, powerColumn, diskPercent, gpuColumn
-        case background
+        case cpuPerCore, fullNames, historyAll, logicalCores, showKernel, hideGraphs
+        case powerColumn, diskPercent, gpuColumn, networkColumn, background
     }
     private let defaults = UserDefaults.standard
     private var values: [Key: Int] = [:]
@@ -76,7 +76,7 @@ enum Speed: Int, CaseIterable {
            bundle.bundleURL.pathExtension == "app" {
             Self.migratePreviewDefaults(in: defaults, from: "io.github.karanocave.betteractivitymonitor", to: domain)
         }
-        defaults.register(defaults: [Key.grouped.rawValue: 1, Key.showKernel.rawValue: 1])
+        defaults.register(defaults: [Key.grouped.rawValue: 1, Key.showKernel.rawValue: 1, Key.powerColumn.rawValue: 1])
         loadValues()
     }
 
@@ -151,12 +151,18 @@ enum Format {
     static func bytes(_ value: UInt64) -> String { size(Double(value)) }
     static func rate(_ value: Double) -> String { size(value) + "/s" }
 
+    @MainActor static func processCPU(_ normalized: Double, cores: Int) -> String {
+        percent(Preferences.shared[.cpuPerCore] == 1 ? normalized * Double(max(1, cores)) : normalized)
+    }
+
     static func size(_ bytes: Double) -> String {
-        switch bytes {
-        case ..<1024: "\(Int(bytes)) B"
-        case ..<1_048_576: decimal(bytes / 1024) + " KiB"
-        case ..<1_073_741_824: decimal(bytes / 1_048_576) + " MiB"
-        default: decimal(bytes / 1_073_741_824) + " GiB"
+        let value = max(0, bytes)
+        switch value {
+        case ..<1024: return "\(Int(value)) B"
+        case ..<1_048_576: return decimal(value / 1024) + " KiB"
+        case ..<1_073_741_824: return decimal(value / 1_048_576) + " MiB"
+        case ..<1_099_511_627_776: return decimal(value / 1_073_741_824) + " GiB"
+        default: return decimal(value / 1_099_511_627_776) + " TiB"
         }
     }
 

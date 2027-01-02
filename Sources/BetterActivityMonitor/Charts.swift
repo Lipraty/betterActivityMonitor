@@ -56,6 +56,15 @@ extension CoreTier {
         }
     }
 
+    @MainActor var shortTitle: String {
+        switch name {
+        case "Super": tr("Super", "超级")
+        case "Performance": tr("Performance", "性能")
+        case "Efficiency": tr("Efficiency", "能效")
+        default: name
+        }
+    }
+
     var color: NSColor {
         switch name {
         case "Super": .systemIndigo

@@ -25,6 +25,7 @@ final class MonitorWindow: NSWindowController, NSWindowDelegate {
     let moreMenu = NSMenu()
     let navigationToggle = NavigationToggle()
     var commandItems: [Selector: NSToolbarItem] = [:]
+    var searchDebounce: Task<Void, Never>?
     var menuTracking = false
     var tableFrozen: Bool { (controlDown || menuTracking) && page.processList }
     private var visible: Bool { window?.occlusionState.contains(.visible) == true }
@@ -102,6 +103,8 @@ final class MonitorWindow: NSWindowController, NSWindowDelegate {
 
     func stop() async throws {
         closing = true
+        searchDebounce?.cancel()
+        searchDebounce = nil
         schedule?.invalidate()
         NotificationCenter.default.removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
@@ -135,6 +138,8 @@ final class MonitorWindow: NSWindowController, NSWindowDelegate {
 
     func navigate(to destination: Page) {
         if destination != page {
+            searchDebounce?.cancel()
+            searchDebounce = nil
             searchItem.endSearchInteraction()
             searchItem.searchField.stringValue = ""
             if page == .performance, !pane.performance.search.isEmpty { pane.performance.search = "" }

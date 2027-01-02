@@ -382,9 +382,17 @@ enum LaunchdParser {
     struct Row: Equatable, Sendable {
         let pid: Int32?
         let exit: LaunchdExit?
+        let unknownStatus: Bool
+
+        init(pid: Int32?, exit: LaunchdExit?, unknownStatus: Bool = false) {
+            self.pid = pid
+            self.exit = exit
+            self.unknownStatus = unknownStatus
+        }
 
         var state: LaunchdJobState {
             if pid != nil { return .running }
+            if unknownStatus { return .unknown }
             guard let exit, exit != .code(0) else { return .stopped }
             return .exited(exit)
         }
@@ -409,12 +417,15 @@ enum LaunchdParser {
             guard fields.count == 3, let pid = Int32(fields[0]), pid >= 0 else { throw error }
             let status = fields[1]
             let exit: LaunchdExit?
+            var unknownStatus = false
             if status == "-" { exit = nil }
+            else if status == "?" { exit = nil; unknownStatus = true }
             else if let value = Int32(status), value != Int32.min { exit = value < 0 ? .signal(-value) : .code(value) }
             else if status.hasPrefix("("), status.hasSuffix(")") { exit = .reported(String(status)) }
-            else { throw error }
+            else { exit = .reported(String(status)) }
             let label = fields[2].trimmingCharacters(in: .whitespaces)
-            guard !label.isEmpty, rows.updateValue(Row(pid: pid == 0 ? nil : pid, exit: exit), forKey: label) == nil
+            guard !label.isEmpty,
+                  rows.updateValue(Row(pid: pid == 0 ? nil : pid, exit: exit, unknownStatus: unknownStatus), forKey: label) == nil
             else { throw error }
         }
         throw error
@@ -496,7 +507,14 @@ private enum LaunchdCommand {
             }
         }
         guard finished.wait(timeout: deadline) == .success, readers.wait(timeout: deadline) == .success else {
-            if process.isRunning { process.terminate() }
+            if process.isRunning {
+                process.terminate()
+                if finished.wait(timeout: .now() + .milliseconds(250)) != .success, process.isRunning {
+                    _ = kill(process.processIdentifier, SIGKILL)
+                    _ = finished.wait(timeout: .now() + .milliseconds(250))
+                }
+            }
+            _ = readers.wait(timeout: .now() + .milliseconds(250))
             throw .timedOut(command, target)
         }
         let captured = result.withLock { $0 }

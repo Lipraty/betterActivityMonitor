@@ -9,6 +9,7 @@ final class HardwareSampler {
     private var disksByID: [UInt64: DiskState] = [:]
     private var accelerator: io_service_t = 0
     private var gpuName: Metric<String> = .unavailable(.unsupported)
+    private var gpuCores: Metric<Int> = .unavailable(.unsupported)
     private var interfaceBuffer = [ifmibdata](repeating: ifmibdata(), count: 32)
     private var interfaceCounters: [String: (received: UInt64, sent: UInt64)] = [:]
     private let configuration = NetworkConfiguration()
@@ -42,8 +43,12 @@ final class HardwareSampler {
                 return .unavailable(.temporarilyUnavailable)
             }
             if !disk.virtual {
-                let stats = property(service, "Statistics") as? NSDictionary
-                rows.append(disk.sample(id: id, stats: stats, elapsed: elapsed))
+                if hasAttachedMedia(driver: service) {
+                    let stats = property(service, "Statistics") as? NSDictionary
+                    rows.append(disk.sample(id: id, stats: stats, elapsed: elapsed))
+                } else {
+                    disk.reset()
+                }
             }
             next[id] = disk
         }
@@ -61,9 +66,13 @@ final class HardwareSampler {
             accelerator = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAccelerator"))
             if accelerator != 0 {
                 gpuName = text(property(accelerator, "model"))
+                gpuCores = (property(accelerator, "gpu-core-count") as? NSNumber).flatMap {
+                    $0.intValue > 0 ? .available($0.intValue) : nil
+                } ?? .unavailable(.unsupported)
             }
         }
         let model: Metric<String> = accelerator == 0 ? .unavailable(.unsupported) : gpuName
+        let cores: Metric<Int> = accelerator == 0 ? .unavailable(.unsupported) : gpuCores
         let stats = accelerator == 0 ? nil : property(accelerator, "PerformanceStatistics") as? NSDictionary
         let reason: MetricAvailability = accelerator == 0 ? .unsupported : .temporarilyUnavailable
         if stats == nil && accelerator != 0 {
@@ -83,17 +92,19 @@ final class HardwareSampler {
         // Alloc system memory is a reservation, not the GPU's capacity or in-use bytes.
         let unified = true
         let used = memory("In use system memory")
+        let allocated = memory("Alloc system memory")
         let total = Metric<UInt64>.unavailable(.notApplicable)
         #else
         let unified = false
         let used = memory("vramUsedBytes")
+        let allocated = Metric<UInt64>.unavailable(.notApplicable)
         let total = memory("vramTotalBytes")
         #endif
         return GPUSample(
-            model: model,
+            model: model, coreCount: cores,
             percent: percent("Device Utilization %"), rendererPercent: percent("Renderer Utilization %"),
             tilerPercent: percent("Tiler Utilization %"),
-            usedBytes: used, totalBytes: total, isUnified: unified
+            usedBytes: used, allocatedBytes: allocated, totalBytes: total, isUnified: unified
         )
     }
 
@@ -133,7 +144,8 @@ final class HardwareSampler {
             next[name] = (current.ifi_ibytes, current.ifi_obytes)
             rows.append(InterfaceSample(
                 id: name, name: configuration.name(name), addresses: configuration.addresses(name),
-                receiveBytesPerSecond: received.rate(elapsed), sendBytesPerSecond: sent.rate(elapsed), wifi: links[name]
+                receiveBytesPerSecond: received.rate(elapsed), sendBytesPerSecond: sent.rate(elapsed),
+                wifi: links[name], isPhysical: configuration.isPhysical(name)
             ))
         }
         interfaceCounters = next
@@ -163,6 +175,17 @@ func coreClusters() -> [Int: String] {
         clusters[id] = type
     }
     return clusters
+}
+
+private func hasAttachedMedia(driver: io_registry_entry_t) -> Bool {
+    var iterator: io_iterator_t = 0
+    guard IORegistryEntryGetChildIterator(driver, kIOServicePlane, &iterator) == KERN_SUCCESS else { return true }
+    defer { IOObjectRelease(iterator) }
+    while case let child = IOIteratorNext(iterator), child != 0 {
+        defer { IOObjectRelease(child) }
+        if IOObjectConformsTo(child, "IOMedia") != 0 { return true }
+    }
+    return false
 }
 
 private func property(_ entry: io_registry_entry_t, _ key: String) -> AnyObject? {
@@ -224,6 +247,8 @@ struct DiskState {
         virtual = connection.value == "Virtual Interface"
     }
 
+    mutating func reset() { previous = nil }
+
     mutating func sample(id: UInt64, stats: NSDictionary?, elapsed: Double?) -> DiskSample {
         defer { previous = stats }
         func change(_ key: String) -> Metric<UInt64> {
@@ -263,6 +288,7 @@ private final class NetworkConfiguration {
     private var inactive: Set<String> = []
     private var addressesByName: [String: [String]]?
     private var names: [String: String] = [:]
+    private var physical: Set<String> = []
 
     init() {
         if let store { watching = SCDynamicStoreSetNotificationKeys(store, nil, patterns) }
@@ -278,6 +304,7 @@ private final class NetworkConfiguration {
         }
         let services = configuredServices()
         var names = services.byInterface
+        physical = services.physical
         var addresses: [String: [String]] = [:]
         for (key, values) in states {
             let components = key.split(separator: "/")
@@ -304,18 +331,30 @@ private final class NetworkConfiguration {
         }
     }
 
-    private func configuredServices() -> (byInterface: [String: String], byID: [String: String]) {
+    private static let physicalTypes: Set<String> = [
+        kSCNetworkInterfaceTypeEthernet as String,
+        kSCNetworkInterfaceTypeIEEE80211 as String,
+        kSCNetworkInterfaceTypeWWAN as String,
+        kSCNetworkInterfaceTypeFireWire as String,
+        kSCNetworkInterfaceTypeBluetooth as String,
+    ]
+
+    private func configuredServices() -> (byInterface: [String: String], byID: [String: String], physical: Set<String>) {
         var byInterface: [String: String] = [:]
         var byID: [String: String] = [:]
+        var physical: Set<String> = []
         for interface in SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] ?? [] {
             guard let id = SCNetworkInterfaceGetBSDName(interface) as String? else { continue }
             byInterface[id] = SCNetworkInterfaceGetLocalizedDisplayName(interface) as String?
+            if let type = SCNetworkInterfaceGetInterfaceType(interface) as String?, Self.physicalTypes.contains(type) {
+                physical.insert(id)
+            }
         }
         guard let preferences = SCPreferencesCreate(nil, "BetterActivityMonitor" as CFString, nil),
               let location = SCNetworkSetCopyCurrent(preferences),
               let services = SCNetworkSetCopyServices(location) as? [SCNetworkService] else {
             Self.logger.notice("network_services_unavailable error=\(SCError(), privacy: .public)")
-            return (byInterface, byID)
+            return (byInterface, byID, physical)
         }
         for service in services {
             guard let name = SCNetworkServiceGetName(service) as String? else { continue }
@@ -323,10 +362,15 @@ private final class NetworkConfiguration {
             if let interface = SCNetworkServiceGetInterface(service),
                let id = SCNetworkInterfaceGetBSDName(interface) as String? { byInterface[id] = name }
         }
-        return (byInterface, byID)
+        return (byInterface, byID, physical)
     }
 
     func name(_ id: String) -> String? { names[id] }
+
+    func isPhysical(_ id: String) -> Bool {
+        guard !InterfaceSample.isVirtualName(id) else { return false }
+        return physical.isEmpty || physical.contains(id)
+    }
 
     func isActive(_ name: String) -> Bool { !inactive.contains(name) }
 

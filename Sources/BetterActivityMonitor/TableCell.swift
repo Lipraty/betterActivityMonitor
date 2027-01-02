@@ -172,7 +172,7 @@ final class MonitorCell: NSTableCellView {
         needsLayout = true
     }
 
-    func configure(_ row: TableRow, page: Page, expanded: Bool, indent: Bool, totalMemory: Metric<UInt64>, diskTotal: Double) {
+    func configure(_ row: TableRow, page: Page, expanded: Bool, indent: Bool, totalMemory: Metric<UInt64>, diskTotal: Double, logicalCores: Int) {
         let preferences = Preferences.shared
         let isCompact = preferences[.compact] == 1
         let section = row.kind == .section
@@ -222,7 +222,7 @@ final class MonitorCell: NSTableCellView {
         } else if let usage = row.usage {
             switch column {
             case .cpu:
-                label.show(usage.cpu, Format.percent)
+                label.show(usage.cpu) { Format.processCPU($0, cores: logicalCores) }
                 intensity = usage.cpu.value
             case .memory:
                 let share = usage.memory.flatMap { used in totalMemory.map { Double(used) / Double($0) * 100 } }

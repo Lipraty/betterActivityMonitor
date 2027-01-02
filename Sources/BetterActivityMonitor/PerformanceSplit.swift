@@ -38,6 +38,7 @@ enum ResourceTarget: Equatable {
         case "ap": tr("Wi-Fi Hotspot", "Wi-Fi 热点")
         case "bridge": tr("Virtual Bridge", "虚拟网桥")
         case "vmenet": tr("Virtual Machine", "虚拟机")
+        case "anri": tr("System Internal", "系统内部接口")
         default: nil
         }
     }
@@ -54,9 +55,11 @@ enum ResourceTarget: Equatable {
 }
 
 private extension SystemSample {
-    // Prefer the first configured interface, not the busiest (which would reorder rows on every tick).
+    // Prefer the first configured physical interface, not virtual tunnels or the busiest adapter.
     var featuredInterface: String? {
-        (interfaces.first { $0.addresses.value?.isEmpty == false } ?? interfaces.first)?.id
+        (interfaces.first { $0.isPhysical && $0.addresses.value?.isEmpty == false }
+            ?? interfaces.first { $0.addresses.value?.isEmpty == false }
+            ?? interfaces.first)?.id
     }
 
     func hasSameResources(as other: SystemSample) -> Bool {
