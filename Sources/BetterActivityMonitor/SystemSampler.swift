@@ -37,6 +37,8 @@ enum MemoryPressure: Sendable {
 }
 
 struct MemorySample: Sendable {
+    let type: Metric<String>
+    let manufacturer: Metric<String>
     let totalBytes: Metric<UInt64>
     let usedBytes: Metric<UInt64>
     let appBytes: Metric<UInt64>
@@ -94,6 +96,7 @@ final class SystemSampler {
     private let logicalCores = number("hw.logicalcpu").map(Int.init)
     private let virtualizationSupported = number("kern.hv_support").map { $0 != 0 }
     private let caches = cacheSizes()
+    private let memoryHardware = installedMemory()
     private let totalMemory = ProcessInfo.processInfo.physicalMemory
     private let pageSize = UInt64(getpagesize())
     private var ticks: [CPUTicks] = []
@@ -234,6 +237,7 @@ final class SystemSampler {
             }
         }
         return MemorySample(
+            type: memoryHardware.type, manufacturer: memoryHardware.manufacturer,
             totalBytes: .available(totalMemory), usedBytes: used,
             appBytes: app, wiredBytes: wired, compressedBytes: compressed,
             cachedBytes: pages.map { (UInt64($0.external_page_count) + UInt64($0.purgeable_count)) * pageSize },

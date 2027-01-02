@@ -138,6 +138,13 @@ final class HardwareSampler {
     }
 }
 
+func installedMemory() -> (type: Metric<String>, manufacturer: Metric<String>) {
+    let chosen = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/chosen")
+    guard chosen != 0 else { return (.unavailable(.unsupported), .unavailable(.unsupported)) }
+    defer { IOObjectRelease(chosen) }
+    return (text(property(chosen, "dram-type")), text(property(chosen, "dram-vendor")))
+}
+
 func coreClusters() -> [Int: String] {
     let cpus = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/cpus")
     guard cpus != 0 else { return [:] }

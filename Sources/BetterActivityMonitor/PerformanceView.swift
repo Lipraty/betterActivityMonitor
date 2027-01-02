@@ -159,6 +159,8 @@ final class PerformanceView: NSView {
                 case .critical: tr("Critical", "严重")
                 }
             }
+            if m.manufacturer.value != nil { detail(tr("Manufacturer", "制造商"), m.manufacturer) { $0 } }
+            if m.type.value != nil { detail(tr("Type", "类型"), m.type) { $0 } }
             detail(tr("Memory pressure", "内存压力"), pressure) { $0 }
             detail(tr("Pressure level", "压力水平"), m.pressurePercent, Format.percent)
             detail(tr("Active", "活跃内存"), m.activeBytes, Format.bytes)
