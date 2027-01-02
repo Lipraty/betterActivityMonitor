@@ -224,8 +224,6 @@ final class PerformanceView: NSView {
                 }
                 if adapter.isWiFi || adapter.wifi != nil {
                     temperatureDetail(tr("Temperature", "温度"), sample.wifiTemperature)
-                } else if sample.wifiTemperature.value != nil {
-                    temperatureDetail(tr("Wi-Fi module", "Wi-Fi 模块温度"), sample.wifiTemperature)
                 }
                 for isIPv6 in [false, true] {
                     let title = isIPv6 ? tr("IPv6 address", "IPv6 地址") : tr("IPv4 address", "IPv4 地址")

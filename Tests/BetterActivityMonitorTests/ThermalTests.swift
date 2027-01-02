@@ -220,7 +220,7 @@ struct ThermalTests {
         #expect(visibleLabels().contains("46.6 °C"))
 
         view.update(snapshot, target: .network("en0"))
-        #expect(visibleLabels().contains("46.6 °C"))
+        #expect(!visibleLabels().contains("46.6 °C"))
 
         view.update(snapshot, target: .gpu)
         #expect(visibleLabels().contains("48.5 °C"))
